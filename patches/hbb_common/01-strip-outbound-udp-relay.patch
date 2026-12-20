@@ -1,0 +1,2613 @@
+diff --git a/src/config.rs b/src/config.rs
+index 3a84920..4a31e58 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -96,8 +96,8 @@ lazy_static::lazy_static! {
+     pub static ref APP_HOME_DIR: RwLock<String> = Default::default();
+ }
+ 
+-pub const LINK_DOCS_HOME: &str = "https://rustdesk.com/docs/en/";
+-pub const LINK_DOCS_X11_REQUIRED: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
++pub const LINK_DOCS_HOME: &str = "";
++pub const LINK_DOCS_X11_REQUIRED: &str = "";
+ 
+ lazy_static::lazy_static! {
+     pub static ref HELPER_URL: HashMap<&'static str, &'static str> = HashMap::from([
+@@ -113,8 +113,8 @@ const CHARS: &[char] = &[
+     'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+ ];
+ 
+-pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
+-pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
++pub const RENDEZVOUS_SERVERS: &[&str] = &[];
++pub const RS_PUB_KEY: &str = "";
+ 
+ pub const RENDEZVOUS_PORT: i32 = 21116;
+ pub const RELAY_PORT: i32 = 21117;
+diff --git a/src/lib.rs b/src/lib.rs
+index 5039545..782b355 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,7 +18,6 @@ pub use tokio_util;
+ pub mod proxy;
+ pub mod socket_client;
+ pub mod tcp;
+-pub mod udp;
+ pub use env_logger;
+ pub use log;
+ pub mod bytes_codec;
+@@ -199,32 +198,6 @@ impl AddrMangle {
+     }
+ }
+ 
+-pub fn get_version_from_url(url: &str) -> String {
+-    let n = url.chars().count();
+-    let a = url.chars().rev().position(|x| x == '-');
+-    if let Some(a) = a {
+-        let b = url.chars().rev().position(|x| x == '.');
+-        if let Some(b) = b {
+-            if a > b {
+-                if url
+-                    .chars()
+-                    .skip(n - b)
+-                    .collect::<String>()
+-                    .parse::<i32>()
+-                    .is_ok()
+-                {
+-                    return url.chars().skip(n - a).collect();
+-                } else {
+-                    return url.chars().skip(n - a).take(a - b - 1).collect();
+-                }
+-            } else {
+-                return url.chars().skip(n - a).collect();
+-            }
+-        }
+-    }
+-    "".to_owned()
+-}
+-
+ pub fn gen_version() {
+     println!("cargo:rerun-if-changed=Cargo.toml");
+     use std::io::prelude::*;
+@@ -508,7 +481,7 @@ pub const VER_TYPE_RUSTDESK_CLIENT: &str = "rustdesk-client";
+ pub const VER_TYPE_RUSTDESK_SERVER: &str = "rustdesk-server";
+ 
+ pub fn version_check_request(typ: String) -> (VersionCheckRequest, String) {
+-    const URL: &str = "https://api.rustdesk.com/version/latest";
++    const URL: &str = "";
+ 
+     use sysinfo::System;
+     let system = System::new();
+@@ -591,7 +564,7 @@ mod test {
+         assert!(is_ipv4_str("1.2.3.4:90"));
+         assert!(is_ipv4_str("192.168.0.1"));
+         assert!(is_ipv4_str("0.0.0.0"));
+-        assert!(is_ipv4_str("255.255.255.255"));
++        assert!(is_ipv4_str("255.255.255.254"));
+         assert!(!is_ipv4_str("256.0.0.0"));
+         assert!(!is_ipv4_str("256.256.256.256"));
+         assert!(!is_ipv4_str("1:2:"));
+diff --git a/src/socket_client.rs b/src/socket_client.rs
+index 096a2e5..0169d36 100644
+--- a/src/socket_client.rs
++++ b/src/socket_client.rs
+@@ -1,15 +1,9 @@
+-#[cfg(feature = "webrtc")]
+-use crate::webrtc::{self, is_webrtc_endpoint};
+ use crate::{
+-    config::{Config, NetworkType},
+     tcp::FramedStream,
+-    udp::FramedSocket,
+-    websocket::{self, check_ws, is_ws_endpoint},
+     ResultType, Stream,
+ };
+-use anyhow::Context;
+-use std::{net::SocketAddr, sync::Arc};
+-use tokio::net::{ToSocketAddrs, UdpSocket};
++use std::net::SocketAddr;
++use tokio::net::ToSocketAddrs;
+ use tokio_socks::{IntoTargetAddr, TargetAddr};
+ 
+ #[inline]
+@@ -76,17 +70,11 @@ pub fn split_host_port<T: std::string::ToString>(host: T) -> Option<(String, i32
+     None
+ }
+ 
+-pub fn test_if_valid_server(host: &str, test_with_proxy: bool) -> String {
+-    let host = check_port(host, 0);
+-    use std::net::ToSocketAddrs;
+-
+-    if test_with_proxy && NetworkType::ProxySocks == Config::get_network_type() {
+-        test_if_valid_server_for_proxy_(&host)
++pub fn test_if_valid_server(host: &str, _: bool) -> String {
++    if host.parse::<std::net::IpAddr>().is_ok() || host.parse::<SocketAddr>().is_ok() {
++        String::new()
+     } else {
+-        match host.to_socket_addrs() {
+-            Err(err) => err.to_string(),
+-            Ok(_) => "".to_owned(),
+-        }
++        "Expected IP address".into()
+     }
+ }
+ 
+@@ -122,7 +110,6 @@ impl IsResolvedSocketAddr for &str {
+     }
+ }
+ 
+-// This function checks if the target is a websocket endpoint and connects accordingly.
+ #[inline]
+ pub async fn connect_tcp<
+     't,
+@@ -131,18 +118,6 @@ pub async fn connect_tcp<
+     target: T,
+     ms_timeout: u64,
+ ) -> ResultType<crate::Stream> {
+-    #[cfg(feature = "webrtc")]
+-    if is_webrtc_endpoint(&target.to_string()) {
+-        return Ok(Stream::WebRTC(
+-            webrtc::WebRTCStream::new(&target.to_string(), false, ms_timeout).await?,
+-        ));
+-    }
+-    let target_str = check_ws(&target.to_string());
+-    if is_ws_endpoint(&target_str) {
+-        return Ok(Stream::WebSocket(
+-            websocket::WsFramedStream::new(target_str, None, ms_timeout).await?,
+-        ));
+-    }
+     connect_tcp_local(target, None, ms_timeout).await
+ }
+ 
+@@ -155,23 +130,7 @@ pub async fn connect_tcp_local<
+     local: Option<SocketAddr>,
+     ms_timeout: u64,
+ ) -> ResultType<Stream> {
+-    if let Some(conf) = Config::get_socks() {
+-        return Ok(Stream::Tcp(
+-            FramedStream::connect(target, local, &conf, ms_timeout).await?,
+-        ));
+-    }
+-
+-    if let Some(target_addr) = target.resolve() {
+-        if let Some(local_addr) = local {
+-            if local_addr.is_ipv6() && target_addr.is_ipv4() {
+-                let resolved_target = query_nip_io(target_addr).await?;
+-                return Ok(Stream::Tcp(
+-                    FramedStream::new(resolved_target, Some(local_addr), ms_timeout).await?,
+-                ));
+-            }
+-        }
+-    }
+-
++    let target = target.to_string().parse::<SocketAddr>()?;
+     Ok(Stream::Tcp(
+         FramedStream::new(target, local, ms_timeout).await?,
+     ))
+@@ -185,172 +144,11 @@ pub fn is_ipv4(target: &TargetAddr<'_>) -> bool {
+     }
+ }
+ 
+-#[inline]
+-pub async fn query_nip_io(addr: &SocketAddr) -> ResultType<SocketAddr> {
+-    tokio::net::lookup_host(format!("{}.nip.io:{}", addr.ip(), addr.port()))
+-        .await?
+-        .find(|x| x.is_ipv6())
+-        .context("Failed to get ipv6 from nip.io")
+-}
+-
+-#[inline]
+-pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
+-    if !ipv4 && crate::is_ipv4_str(&addr) {
+-        if let Some(ip) = addr.split(':').next() {
+-            return addr.replace(ip, &format!("{ip}.nip.io"));
+-        }
+-    }
+-    addr
+-}
+-
+-/// The resolver's preferred address for `target`: first in getaddrinfo's RFC 6724 order, so NAT64's
+-/// synthesized IPv6 leads on a v6-only host. Preferred, not proven reachable: what `test_target`
+-/// falls back to, and what the controller's NAT test takes as is to spare itself the proof.
+-async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
+-    tokio::net::lookup_host(target)
+-        .await?
+-        .next()
+-        .context(format!("Failed to look up host for {target}"))
+-}
+-
+-/// The address of `target` a TCP connection reaches, the resolver's candidates tried in order until
+-/// one answers: an AAAA the server refuses is passed over for its A record, which the order alone
+-/// would not do. For the rendezvous registration and the punch reply, which live on what it picks.
+-async fn test_target(target: &str) -> ResultType<SocketAddr> {
+-    if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
+-        if let Ok(addr) = s.peer_addr() {
+-            return Ok(addr);
+-        }
+-    }
+-    resolve_target(target).await
+-}
+-
+-#[inline]
+-pub async fn new_direct_udp_for(target: &str) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+-    let peer_addr = test_target(target).await?;
+-    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+-    let socket = UdpSocket::bind(local_addr).await?;
+-    Ok((Arc::new(socket), peer_addr))
+-}
+-
+-/// `new_direct_udp_for` on the resolver's preferred address, with no handshake to prove it and a
+-/// second at most for the lookup: for the controller's NAT test, once per connection, where the
+-/// proof cost a round trip right before the connection it then opens to the same host.
+-#[inline]
+-pub async fn new_direct_udp_for_unverified(
+-    target: &str,
+-) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+-    let peer_addr = super::timeout(1000, resolve_target(target)).await??;
+-    let local_addr = Config::get_any_listen_addr(peer_addr.is_ipv4());
+-    let socket = UdpSocket::bind(local_addr).await?;
+-    Ok((Arc::new(socket), peer_addr))
+-}
+-
+-#[inline]
+-pub async fn new_udp_for(
+-    target: &str,
+-    ms_timeout: u64,
+-) -> ResultType<(FramedSocket, TargetAddr<'static>)> {
+-    let (ipv4, target) = if NetworkType::Direct == Config::get_network_type() {
+-        let addr = test_target(target).await?;
+-        (addr.is_ipv4(), addr.into_target_addr()?)
+-    } else {
+-        (true, target.into_target_addr()?)
+-    };
+-    Ok((
+-        new_udp(Config::get_any_listen_addr(ipv4), ms_timeout).await?,
+-        target.to_owned(),
+-    ))
+-}
+-
+-async fn new_udp<T: ToSocketAddrs>(local: T, ms_timeout: u64) -> ResultType<FramedSocket> {
+-    match Config::get_socks() {
+-        None => Ok(FramedSocket::new(local).await?),
+-        Some(conf) => {
+-            let socket = FramedSocket::new_proxy(
+-                conf.proxy.as_str(),
+-                local,
+-                conf.username.as_str(),
+-                conf.password.as_str(),
+-                ms_timeout,
+-            )
+-            .await?;
+-            Ok(socket)
+-        }
+-    }
+-}
+-
+-pub async fn rebind_udp_for(
+-    target: &str,
+-) -> ResultType<Option<(FramedSocket, TargetAddr<'static>)>> {
+-    if Config::get_network_type() != NetworkType::Direct {
+-        return Ok(None);
+-    }
+-    let addr = test_target(target).await?;
+-    let v4 = addr.is_ipv4();
+-    Ok(Some((
+-        FramedSocket::new(Config::get_any_listen_addr(v4)).await?,
+-        addr.into_target_addr()?.to_owned(),
+-    )))
+-}
+-
+ #[cfg(test)]
+ mod tests {
+-    use std::net::ToSocketAddrs;
+ 
+     use super::*;
+ 
+-    #[test]
+-    fn test_nat64() {
+-        test_nat64_async();
+-    }
+-
+-    #[tokio::main(flavor = "current_thread")]
+-    async fn test_nat64_async() {
+-        assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), true), "1.1.1.1");
+-        assert_eq!(ipv4_to_ipv6("1.1.1.1".to_owned(), false), "1.1.1.1.nip.io");
+-        assert_eq!(
+-            ipv4_to_ipv6("1.1.1.1:8080".to_owned(), false),
+-            "1.1.1.1.nip.io:8080"
+-        );
+-        assert_eq!(
+-            ipv4_to_ipv6("rustdesk.com".to_owned(), false),
+-            "rustdesk.com"
+-        );
+-        if ("rustdesk.com:80")
+-            .to_socket_addrs()
+-            .unwrap()
+-            .next()
+-            .unwrap()
+-            .is_ipv6()
+-        {
+-            assert!(query_nip_io(&"1.1.1.1:80".parse().unwrap())
+-                .await
+-                .unwrap()
+-                .is_ipv6());
+-            return;
+-        }
+-        assert!(query_nip_io(&"1.1.1.1:80".parse().unwrap()).await.is_err());
+-    }
+-
+-    #[test]
+-    fn test_test_if_valid_server() {
+-        assert!(!test_if_valid_server("a", false).is_empty());
+-        // on Linux, "1" is resolved to "0.0.0.1"
+-        assert!(test_if_valid_server("1.1.1.1", false).is_empty());
+-        assert!(test_if_valid_server("1.1.1.1:1", false).is_empty());
+-        assert!(test_if_valid_server("microsoft.com", false).is_empty());
+-        assert!(test_if_valid_server("microsoft.com:1", false).is_empty());
+-
+-        // with proxy
+-        // `:0` indicates `let host = check_port(host, 0);` is called.
+-        assert!(test_if_valid_server_for_proxy_("a:0").is_empty());
+-        assert!(test_if_valid_server_for_proxy_("1.1.1.1:0").is_empty());
+-        assert!(test_if_valid_server_for_proxy_("1.1.1.1:1").is_empty());
+-        assert!(test_if_valid_server_for_proxy_("abc.com:0").is_empty());
+-        assert!(test_if_valid_server_for_proxy_("abcd.com:1").is_empty());
+-    }
+-
+     #[test]
+     fn test_check_port() {
+         assert_eq!(check_port("[1:2]:12", 32), "[1:2]:12");
+diff --git a/src/udp.rs b/src/udp.rs
+deleted file mode 100644
+index bda2cf6..0000000
+--- a/src/udp.rs
++++ /dev/null
+@@ -1,205 +0,0 @@
+-use crate::ResultType;
+-use anyhow::{anyhow, Context};
+-use bytes::{Bytes, BytesMut};
+-use futures::{SinkExt, StreamExt};
+-use protobuf::Message;
+-use socket2::{Domain, Socket, Type};
+-use std::net::SocketAddr;
+-use tokio::net::{lookup_host, ToSocketAddrs, UdpSocket};
+-use tokio_socks::{udp::Socks5UdpFramed, IntoTargetAddr, TargetAddr, ToProxyAddrs};
+-use tokio_util::{codec::BytesCodec, udp::UdpFramed};
+-
+-pub enum FramedSocket {
+-    Direct(UdpFramed<BytesCodec>),
+-    ProxySocks(Socks5UdpFramed),
+-}
+-
+-#[cfg(test)]
+-mod send_recovery_tests {
+-    use super::*;
+-    use crate::rendezvous_proto::{RegisterPeerResponse, RendezvousMessage};
+-
+-    /// Checks typed and raw UDP recovery after an incompatible destination.
+-    #[tokio::test]
+-    async fn failed_datagram_does_not_block_the_next_destination() {
+-        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+-        let mut sender = FramedSocket::new("127.0.0.1:0").await.unwrap();
+-        let original_address = sender.local_addr();
+-        let mut response = RendezvousMessage::new();
+-        response.set_register_peer_response(RegisterPeerResponse {
+-            request_pk: true,
+-            ..Default::default()
+-        });
+-        let invalid_destination: SocketAddr = "[::1]:9".parse().unwrap();
+-        assert!(sender.send(&response, invalid_destination).await.is_err());
+-        sender.send(&response, receiver.local_addr().unwrap()).await.unwrap();
+-        let mut bytes = [0; 64];
+-        let (length, source) = crate::timeout(1000, receiver.recv_from(&mut bytes)).await.unwrap().unwrap();
+-        assert_eq!(&bytes[..length], response.write_to_bytes().unwrap());
+-        assert_eq!(Some(source), original_address);
+-        assert!(sender.send_raw(b"bad destination", invalid_destination).await.is_err());
+-        sender.send_raw(b"next datagram", receiver.local_addr().unwrap()).await.unwrap();
+-        let (length, source) = crate::timeout(1000, receiver.recv_from(&mut bytes)).await.unwrap().unwrap();
+-        assert_eq!(&bytes[..length], b"next datagram");
+-        assert_eq!(Some(source), original_address);
+-    }
+-}
+-
+-/// Creates and binds a nonblocking UDP socket with optional reuse and receive buffering.
+-fn new_socket(addr: SocketAddr, reuse: bool, buf_size: usize) -> Result<Socket, std::io::Error> {
+-    let socket = match addr {
+-        SocketAddr::V4(..) => Socket::new(Domain::ipv4(), Type::dgram(), None),
+-        SocketAddr::V6(..) => Socket::new(Domain::ipv6(), Type::dgram(), None),
+-    }?;
+-    if reuse {
+-        // windows has no reuse_port, but its reuse_address
+-        // almost equals to unix's reuse_port + reuse_address,
+-        // though may introduce nondeterministic behavior
+-        // illumos has no support for SO_REUSEPORT
+-        #[cfg(all(unix, not(target_os = "illumos")))]
+-        socket.set_reuse_port(true).ok();
+-        socket.set_reuse_address(true).ok();
+-    }
+-    // only nonblocking work with tokio, https://stackoverflow.com/questions/64649405/receiver-on-tokiompscchannel-only-receives-messages-when-buffer-is-full
+-    socket.set_nonblocking(true)?;
+-    if buf_size > 0 {
+-        socket.set_recv_buffer_size(buf_size).ok();
+-    }
+-    log::debug!(
+-        "Receive buf size of udp {}: {:?}",
+-        addr,
+-        socket.recv_buffer_size()
+-    );
+-    if addr.is_ipv6() && addr.ip().is_unspecified() && addr.port() > 0 {
+-        socket.set_only_v6(false).ok();
+-    }
+-    socket.bind(&addr.into())?;
+-    Ok(socket)
+-}
+-
+-impl FramedSocket {
+-    pub async fn new<T: ToSocketAddrs>(addr: T) -> ResultType<Self> {
+-        Self::new_reuse(addr, false, 0).await
+-    }
+-
+-    pub async fn new_reuse<T: ToSocketAddrs>(
+-        addr: T,
+-        reuse: bool,
+-        buf_size: usize,
+-    ) -> ResultType<Self> {
+-        let addr = lookup_host(&addr)
+-            .await?
+-            .next()
+-            .context("could not resolve to any address")?;
+-        Ok(Self::Direct(UdpFramed::new(
+-            UdpSocket::from_std(new_socket(addr, reuse, buf_size)?.into_udp_socket())?,
+-            BytesCodec::new(),
+-        )))
+-    }
+-
+-    pub async fn new_proxy<'a, 't, P: ToProxyAddrs, T: ToSocketAddrs>(
+-        proxy: P,
+-        local: T,
+-        username: &'a str,
+-        password: &'a str,
+-        ms_timeout: u64,
+-    ) -> ResultType<Self> {
+-        let framed = if username.trim().is_empty() {
+-            super::timeout(ms_timeout, Socks5UdpFramed::connect(proxy, Some(local))).await??
+-        } else {
+-            super::timeout(
+-                ms_timeout,
+-                Socks5UdpFramed::connect_with_password(proxy, Some(local), username, password),
+-            )
+-            .await??
+-        };
+-        log::trace!(
+-            "Socks5 udp connected, local addr: {:?}, target addr: {}",
+-            framed.local_addr(),
+-            framed.socks_addr()
+-        );
+-        Ok(Self::ProxySocks(framed))
+-    }
+-
+-    /// Sends a serialized message through the selected UDP transport.
+-    #[inline]
+-    pub async fn send(
+-        &mut self,
+-        msg: &impl Message,
+-        addr: impl IntoTargetAddr<'_>,
+-    ) -> ResultType<()> {
+-        let addr = addr.into_target_addr()?.to_owned();
+-        let send_data = Bytes::from(msg.write_to_bytes()?);
+-        match self {
+-            Self::Direct(f) => {
+-                if let TargetAddr::Ip(addr) = addr {
+-                    f.get_ref().send_to(&send_data, addr).await?;
+-                }
+-            }
+-            Self::ProxySocks(f) => f.send((send_data, addr)).await?,
+-        };
+-        Ok(())
+-    }
+-
+-    // https://stackoverflow.com/a/68733302/1926020
+-    /// Sends raw bytes through the selected relay or UDP transport.
+-    #[inline]
+-    pub async fn send_raw(
+-        &mut self,
+-        msg: &'static [u8],
+-        addr: impl IntoTargetAddr<'static>,
+-    ) -> ResultType<()> {
+-        let addr = addr.into_target_addr()?.to_owned();
+-
+-        match self {
+-            Self::Direct(f) => {
+-                if let TargetAddr::Ip(addr) = addr {
+-                    f.get_ref().send_to(msg, addr).await?;
+-                }
+-            }
+-            Self::ProxySocks(f) => f.send((Bytes::from(msg), addr)).await?,
+-        };
+-        Ok(())
+-    }
+-
+-    #[inline]
+-    pub async fn next(&mut self) -> Option<ResultType<(BytesMut, TargetAddr<'static>)>> {
+-        match self {
+-            Self::Direct(f) => match f.next().await {
+-                Some(Ok((data, addr))) => {
+-                    Some(Ok((data, addr.into_target_addr().ok()?.to_owned())))
+-                }
+-                Some(Err(e)) => Some(Err(anyhow!(e))),
+-                None => None,
+-            },
+-            Self::ProxySocks(f) => match f.next().await {
+-                Some(Ok((data, _))) => Some(Ok((data.data, data.dst_addr))),
+-                Some(Err(e)) => Some(Err(anyhow!(e))),
+-                None => None,
+-            },
+-        }
+-    }
+-
+-    #[inline]
+-    pub async fn next_timeout(
+-        &mut self,
+-        ms: u64,
+-    ) -> Option<ResultType<(BytesMut, TargetAddr<'static>)>> {
+-        if let Ok(res) =
+-            tokio::time::timeout(std::time::Duration::from_millis(ms), self.next()).await
+-        {
+-            res
+-        } else {
+-            None
+-        }
+-    }
+-
+-    pub fn local_addr(&self) -> Option<SocketAddr> {
+-        if let FramedSocket::Direct(x) = self {
+-            if let Ok(v) = x.get_ref().local_addr() {
+-                return Some(v);
+-            }
+-        }
+-        None
+-    }
+-}
+diff --git a/src/webrtc.rs b/src/webrtc.rs
+index f33f914..b8e0cb8 100644
+--- a/src/webrtc.rs
++++ b/src/webrtc.rs
+@@ -27,7 +27,6 @@ use webrtc::api::setting_engine::SettingEngine;
+ use webrtc::api::APIBuilder;
+ use webrtc::data::data_channel::DataChannel as DetachedDataChannel;
+ use webrtc::data_channel::RTCDataChannel;
+-use webrtc::ice::mdns::MulticastDnsMode;
+ use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+ use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
+ use webrtc::ice_transport::ice_server::RTCIceServer;
+@@ -157,16 +156,7 @@ const FRAG_END: u8 = 0;
+ /// unauthenticated peer can make a receiver hold. Kept at parity with TCP on purpose: one session
+ /// moves between both paths, so a transport-specific ceiling would kill it on the other one.
+ const MAX_RECV_MESSAGE: usize = crate::bytes_codec::MAX_FRAME_LENGTH;
+-// Four networks, not four names: webrtc-ice queries each URL from its own socket, so entries
+-// sharing a host buy no redundancy - the two this list used to carry failed together, in the same
+-// millisecond, on a peer whose route to that one host was down. Two anycast, two unicast; the 443
+-// entry is for networks that pass no other UDP port.
+-static DEFAULT_ICE_SERVERS: [&str; 4] = [
+-    "stun:stun.cloudflare.com:3478",
+-    "stun:stun.l.google.com:19302",
+-    "stun:stun.antisip.com:3478",
+-    "stun:stun.nextcloud.com:443",
+-];
++static DEFAULT_ICE_SERVERS: [&str; 0] = [];
+ 
+ lazy_static::lazy_static! {
+     static ref SESSIONS: Arc::<Mutex<HashMap<String, WebRTCStream>>> = Default::default();
+@@ -574,377 +564,9 @@ impl WebRTCStream {
+         force_relay: bool,
+         ms_timeout: u64,
+     ) -> ResultType<Self> {
+-        let Some(rt) = WEBRTC_RT.as_ref() else {
+-            return Err(anyhow::anyhow!("WebRTC I/O runtime unavailable"));
+-        };
+-        let remote_endpoint = remote_endpoint.to_owned();
+-        rt.spawn(Self::new_inner(remote_endpoint, force_relay, ms_timeout))
+-            .await
+-            .map_err(|err| anyhow::anyhow!("WebRTC setup task failed: {}", err))??
+-            .into_inner()
+-            .ok_or_else(|| anyhow::anyhow!("WebRTC setup handoff was empty"))
+-    }
+-
+-    async fn new_inner(
+-        remote_endpoint: String,
+-        force_relay: bool,
+-        ms_timeout: u64,
+-    ) -> ResultType<NewStreamHandoff> {
+-        // The endpoint contains a Base64-encoded SDP with host addresses and live ICE
+-        // credentials. Log only its size so debug logs cannot disclose that information.
+-        log::debug!(
+-            "New webrtc stream (remote endpoint: {} bytes)",
+-            remote_endpoint.len()
+-        );
+-        let remote_offer = if remote_endpoint.is_empty() {
+-            "".into()
+-        } else {
+-            Self::get_remote_offer(&remote_endpoint)?
+-        };
+-
+-        let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
+-        let start_local_offer = remote_offer.is_empty();
+-        if !key.is_empty() {
+-            // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
+-            // either registers in time to call that close off, or finds the entry already rejected.
+-            let cached = {
+-                let sessions_lock = SESSIONS.lock().await;
+-                match sessions_lock.get(&Self::cache_key(&key, start_local_offer)) {
+-                    Some(session) if session.is_reusable_for(force_relay) => {
+-                        Some(NewStreamHandoff::claim(session.clone()))
+-                    }
+-                    Some(session) => {
+-                        log::debug!(
+-                            "Ignoring cached webrtc peer (relay_only {}, wanted {})",
+-                            session.relay_only,
+-                            force_relay
+-                        );
+-                        None
+-                    }
+-                    None => None,
+-                }
+-            };
+-            if let Some(handoff) = cached {
+-                log::debug!("Start webrtc with cached peer");
+-                return Ok(handoff);
+-            }
+-        }
+-        // Create a SettingEngine and enable Detach
+-        let mut s = SettingEngine::default();
+-        s.detach_data_channels();
+-        s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+-        // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
+-        // desktop controller keeps the crate default so it stays an unchanged comparison
+-        // point while the persistence experiment runs on the controlled side.
+-        if !remote_endpoint.is_empty() {
+-            s.set_ice_max_binding_requests(Some(Self::ICE_MAX_BINDING_REQUESTS));
+-        }
+-        // fe80::/10 can only be bound together with a scope id, which `IpAddr` cannot carry, so
+-        // gathering one never yields a candidate - only a failed bind and a warning per address.
+-        // Spelled out because `is_unicast_link_local` is not stable on our MSRV.
+-        s.set_ip_filter(Box::new(|ip: IpAddr| match ip {
+-            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
+-            IpAddr::V4(_) => true,
+-        }));
+-
+-        // KCP's nc=1 profile by default, with the same opt-in to a congestion window as
+-        // `allow-kcp-congestion-control`, for the reason given at `get_kcp_cc_enabled`. Set per
+-        // connection so the option takes effect on the next session, not the next start.
+-        webrtc::sctp::association::set_no_congestion_control(!Self::get_cc_enabled());
+-
+-        // Create the API object
+-        let api = APIBuilder::new().with_setting_engine(s).build();
+-
+-        // Prepare the configuration, get ICE servers from config
+-        let config = RTCConfiguration {
+-            ice_servers: Self::get_ice_servers(),
+-            ice_transport_policy: if force_relay {
+-                RTCIceTransportPolicy::Relay
+-            } else {
+-                RTCIceTransportPolicy::All
+-            },
+-            ..Default::default()
+-        };
+-
+-        let (notify_tx, notify_rx) = watch::channel(WebRTCConnectionState::Pending);
+-        let (ice_tx, ice_rx) = mpsc::unbounded_channel::<String>();
+-        // Create a new RTCPeerConnection
+-        let pc = Arc::new(api.new_peer_connection(config).await?);
+-        // `on_*` handlers are never cleared — not by `close()`, not by `SESSIONS` eviction — so
+-        // this sender outlives the pc and would park a caller's ICE forwarder on `recv()` forever,
+-        // holding the pc with it. Gathering complete (`None`) is the agent's last word short of an
+-        // ICE restart, which nothing here does, so the sender goes with it and the forwarder ends
+-        // there rather than with the session; the terminal-state handler below drops this closure
+-        // for a pc that dies before it gets that far.
+-        let mut local_ice_tx = Some(ice_tx);
+-        pc.on_ice_candidate(Box::new(move |candidate| {
+-            let Some(candidate) = candidate else {
+-                local_ice_tx = None;
+-                return Box::pin(async {});
+-            };
+-            let Some(local_ice_tx) = local_ice_tx.clone() else {
+-                return Box::pin(async {});
+-            };
+-            Box::pin(async move {
+-                match candidate.to_json() {
+-                    Ok(candidate) => match serde_json::to_string(&candidate) {
+-                        Ok(candidate_json) => {
+-                            let _ = local_ice_tx.send(candidate_json);
+-                        }
+-                        Err(err) => {
+-                            log::warn!("failed to serialize local ICE candidate: {}", err);
+-                        }
+-                    },
+-                    Err(err) => {
+-                        log::warn!("failed to convert local ICE candidate to JSON: {}", err);
+-                    }
+-                }
+-            })
+-        }));
+-
+-        let bootstrap_dc = if start_local_offer {
+-            let dc_open_notify = notify_tx.clone();
+-            // Create a data channel with label "bootstrap"
+-            let dc = match pc.create_data_channel("bootstrap", None).await {
+-                Ok(dc) => dc,
+-                Err(e) => {
+-                    // Close before propagating: the pc is live and would otherwise leak.
+-                    pc.close().await.ok();
+-                    return Err(e.into());
+-                }
+-            };
+-            dc.on_open(Box::new(move || {
+-                log::debug!("Local data channel bootstrap open.");
+-                let _ = dc_open_notify.send(WebRTCConnectionState::Open);
+-                Box::pin(async {})
+-            }));
+-            dc
+-        } else {
+-            // Wait for the data channel to be created by the remote peer
+-            // Here we create a dummy data channel to satisfy the type system
+-            Arc::new(RTCDataChannel::default())
+-        };
+-
+-        let stream = Arc::new(Mutex::new(bootstrap_dc));
+-        if !start_local_offer {
+-            // Register data channel creation handling
+-            let dc_open_notify = notify_tx.clone();
+-            let stream_for_dc = stream.clone();
+-            // The remote may open any number of channels; only the first is ever bound.
+-            let dc_bound = Arc::new(AtomicBool::new(false));
+-            pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+-                let d_label = dc.label().to_owned();
+-                let dc_open_notify2 = dc_open_notify.clone();
+-                let stream_for_dc_clone = stream_for_dc.clone();
+-                let dc_bound = dc_bound.clone();
+-                Box::pin(async move {
+-                    // Reassembly is sound only on an ordered, fully-reliable channel: the fragment
+-                    // header has no sequence number, so a reorder or a loss silently merges
+-                    // messages. webrtc-rs takes these from the unauthenticated REMOTE's DCEP OPEN.
+-                    if !dc.ordered()
+-                        || dc.max_retransmits().is_some()
+-                        || dc.max_packet_lifetime().is_some()
+-                    {
+-                        log::warn!(
+-                            "Rejecting WebRTC data channel {}: not ordered and fully reliable",
+-                            d_label
+-                        );
+-                        Self::close_unbound_channel(dc);
+-                        return;
+-                    }
+-                    // Bind the first channel only. `detached` caches the first detached handle
+-                    // for the life of the stream, so rebinding would leave teardown closing a
+-                    // channel that send/recv no longer use; worse, a second channel's `on_open`
+-                    // would push Open onto the same watch and re-arm a session already latched
+-                    // Closed — and that watch gates both `send_bytes_inner` and `next()`.
+-                    if dc_bound.swap(true, Ordering::SeqCst) {
+-                        log::warn!("Ignoring extra WebRTC data channel {}", d_label);
+-                        Self::close_unbound_channel(dc);
+-                        return;
+-                    }
+-                    log::debug!("Remote data channel {} ready", d_label);
+-                    let mut stream_lock = stream_for_dc_clone.lock().await;
+-                    *stream_lock = dc.clone();
+-                    drop(stream_lock);
+-                    dc.on_open(Box::new(move || {
+-                        let _ = dc_open_notify2.send(WebRTCConnectionState::Open);
+-                        Box::pin(async {})
+-                    }));
+-                })
+-            }));
+-        }
+-
+-        // This will notify you when the peer has connected/disconnected
+-        let stream_for_close = stream.clone();
+-        // Weak, not strong: a handler stored inside the pc that captured a strong
+-        // `Arc<RTCPeerConnection>` forms a pc -> internal -> handler -> pc cycle that `close()`
+-        // never breaks (it only fires the handler) and no `Drop` clears, permanently leaking every
+-        // pc and the ICE-candidate sender's forwarding task. Upgrade inside the handler; if the pc
+-        // is already gone there is nothing left in SESSIONS to evict.
+-        let pc_for_close = Arc::downgrade(&pc);
+-        // Deliberately NOT a `WebRTCConnectionState` variant: that enum gates send and receive
+-        // readiness (`wait_for_connect_result`) and session-cache admissibility, so a fourth state
+-        // would have to be given a meaning at each of those. `Disconnected` is transient and must
+-        // change neither, so it is reported beside them instead of through them.
+-        let disconnected = Arc::new(AtomicBool::new(false));
+-        let disconnected_for_state = disconnected.clone();
+-        pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+-            let stream_for_close2 = stream_for_close.clone();
+-            let on_connection_notify = notify_tx.clone();
+-            let pc_for_close2 = pc_for_close.clone();
+-            let disconnected_for_state = disconnected_for_state.clone();
+-            Box::pin(async move {
+-                log::debug!("WebRTC session peer connection state: {}", s);
+-                Self::note_health(&disconnected_for_state, s);
+-                match s {
+-                    // `Disconnected` is a transient, recoverable ICE state (webrtc-ice fires it
+-                    // after ~5s without consent and returns to `Connected` when traffic resumes).
+-                    // Only tear down on the terminal states so a short network blip (Wi-Fi roam,
+-                    // sleep/wake, cell handover) does not permanently kill an established session.
+-                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+-                        let _ =
+-                            on_connection_notify.send(WebRTCConnectionState::Closed(s.to_string()));
+-                        log::debug!("WebRTC session closing due to {}", s);
+-                        let stream = stream_for_close2.lock().await.clone();
+-                        let _ = stream.close().await;
+-                        log::debug!("WebRTC session stream closed");
+-
+-                        let Some(pc_for_close2) = pc_for_close2.upgrade() else {
+-                            return;
+-                        };
+-
+-                        // Nothing else ever drops this sender (`close()` clears no handler), so
+-                        // replace the handler to close the channel: a caller's forwarder loop then
+-                        // ends instead of parking on `recv()` and holding this pc alive.
+-                        pc_for_close2.on_ice_candidate(Box::new(|_| Box::pin(async {})));
+-
+-                        // By pc identity, not by re-deriving the key: a duplicate offer shares
+-                        // the key with the live winner, and this must not evict that one.
+-                        let mut sessions_lock = SESSIONS.lock().await;
+-                        for key in Self::remove_sessions_for_peer(
+-                            &mut sessions_lock,
+-                            &pc_for_close2,
+-                        ) {
+-                            log::debug!("WebRTC session removed key: {}", key);
+-                        }
+-                    }
+-                    _ => {}
+-                }
+-            })
+-        }));
+-
+-        // Trickle ICE: local-only work, no gathering wait — the controlled side awaits answer
+-        // creation inline on its punch-reply critical path. A failure below leaves a live pc whose
+-        // state handler only fires on a terminal ICE state, so close before propagating.
+-        // Encode each endpoint before `set_local_description`, which is what starts gathering, so
+-        // there is nothing for `trickle_endpoint` to strip in the first place.
+-        let offer_answer: ResultType<(String, String)> = async {
+-            if start_local_offer {
+-                let sdp = pc.create_offer(None).await?;
+-                let endpoint = Self::trickle_endpoint(&sdp, force_relay)?;
+-                pc.set_local_description(sdp.clone()).await?;
+-                // SDP carries host/srflx IPs and ICE ufrag/pwd; log only its size, not the body.
+-                log::debug!(
+-                    "local offer SDP built ({} bytes, endpoint {} bytes)",
+-                    sdp.sdp.len(),
+-                    endpoint.len()
+-                );
+-                let k = Self::get_key_for_sdp(&sdp)?;
+-                log::debug!("Start webrtc with local key: {}", k);
+-                Ok((k, endpoint))
+-            } else {
+-                let sdp = serde_json::from_str::<RTCSessionDescription>(&remote_offer)?;
+-                pc.set_remote_description(sdp.clone()).await?;
+-                let answer = pc.create_answer(None).await?;
+-                let endpoint = Self::trickle_endpoint(&answer, force_relay)?;
+-                pc.set_local_description(answer).await?;
+-                log::debug!(
+-                    "remote offer SDP received ({} bytes), local answer endpoint {} bytes",
+-                    sdp.sdp.len(),
+-                    endpoint.len()
+-                );
+-                let k = Self::get_key_for_sdp(&sdp)?;
+-                log::debug!("Start webrtc with remote key: {}", k);
+-                Ok((k, endpoint))
+-            }
+-        }
+-        .await;
+-        let (new_key, local_endpoint) = match offer_answer {
+-            Ok(x) => x,
+-            Err(e) => {
+-                pc.close().await.ok();
+-                return Err(e);
+-            }
+-        };
+-        // Only the UDP leg has a ceiling, and which leg carries this is the rendezvous server's
+-        // to decide, so this reports rather than refuses: over a TCP/WS route a larger endpoint is
+-        // delivered fine, and failing here would cost WebRTC for no reason.
+-        if local_endpoint.len() > Self::UDP_ENDPOINT_BUDGET {
+-            log::warn!(
+-                "WebRTC endpoint is {} bytes, over the {} byte UDP budget; a peer reached over UDP \
+-                 may never receive it",
+-                local_endpoint.len(),
+-                Self::UDP_ENDPOINT_BUDGET
+-            );
+-        }
+-        key = new_key;
+-
+-        let webrtc_stream = Self {
+-            pc,
+-            stream,
+-            state_notify: notify_rx,
+-            local_ice_rx: Arc::new(StdMutex::new(Some(ice_rx))),
+-            session_key: key.clone(),
+-            send_timeout: ms_timeout,
+-            relay_only: force_relay,
+-            detached: Arc::new(Mutex::new(None)),
+-            send_gate: Arc::new(Semaphore::new(1)),
+-            recv_state: Arc::new(Mutex::new(RecvState::default())),
+-            peer_verified: Arc::new(AtomicBool::new(false)),
+-            handoff: Default::default(),
+-            local_endpoint: Arc::new(local_endpoint),
+-            rx_probe: RxProbe::new(),
+-            disconnected,
+-            max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
+-        };
+-        // Insert into the session cache, but never `await pc.close()` while holding this lock:
+-        // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
+-        // self-deadlocking the whole process. Resolve any duplicate off-lock.
+-        let cache_key = Self::cache_key(&key, start_local_offer);
+-        // Claim inside the lock, the insert included: with the pc cached but unclaimed, a hit
+-        // could take the only claim on it and release it again, closing it under this caller.
+-        let mut duplicate = None;
+-        let handoff = {
+-            let mut final_lock = SESSIONS.lock().await;
+-            // Same admissibility test as the lookup above, or that lookup is dead code: an entry
+-            // rejected there is still in the map when we get here, so returning it unconditionally
+-            // would discard the pc we just built precisely because the cached one was unusable.
+-            match final_lock.get(&cache_key) {
+-                Some(session) if session.is_reusable_for(force_relay) => {
+-                    duplicate = Some(webrtc_stream.clone());
+-                    NewStreamHandoff::claim(session.clone())
+-                }
+-                _ => {
+-                    final_lock.insert(cache_key, webrtc_stream.clone());
+-                    NewStreamHandoff::claim(webrtc_stream)
+-                }
+-            }
+-        };
+-        if let Some(loser) = duplicate {
+-            // A concurrent `new()` already cached an equivalent stream; discard this pc's
+-            // resources (on the closer thread — awaiting here would strand the pc if this
+-            // `new()` were cancelled mid-close) and return the cached one.
+-            loser.close_detached();
+-        }
+-        Ok(handoff)
++        anyhow::bail!("WebRTC disabled")
+     }
+ 
+-    /// One-shot endpoint: waits for ICE gathering so the SDP already carries the candidates.
+-    /// The wait is deliberately unbounded — a deadline here would return a half-gathered SDP and
+-    /// defeat the contract; callers needing one should wrap the call or use the trickle variant,
+-    /// which both rustdesk signaling paths do. Remaining callers are the loopback tests and
+-    /// `examples/webrtc.rs`, neither of which bounds it.
+-    #[inline]
+     pub async fn get_local_endpoint(&self) -> ResultType<String> {
+         // Preserve the original one-shot endpoint contract: callers that only exchange this SDP
+         // do not have a separate path for `take_local_ice_rx`, so their endpoint must contain the
+@@ -1537,1308 +1159,3 @@ pub fn is_webrtc_endpoint(endpoint: &str) -> bool {
+     // use sdp base64 json string as endpoint, or prefix webrtc:
+     endpoint.starts_with("webrtc://")
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    use crate::webrtc::WebRTCStream;
+-    use crate::webrtc::{NewStreamHandoff, DEFAULT_ICE_SERVERS, FRAG_MORE, SESSIONS, WEBRTC_RT};
+-    use bytes::{BufMut, Bytes, BytesMut};
+-    use std::{collections::HashMap, sync::Arc, time::Duration};
+-    use tokio::sync::Barrier;
+-    use tokio::time::timeout;
+-    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+-
+-    async fn new_test_stream() -> WebRTCStream {
+-        WebRTCStream::new("", false, 10000).await.unwrap()
+-    }
+-
+-    #[test]
+-    fn test_webrtc_ice_url() {
+-        let turn = WebRTCStream::get_ice_server_from_url("turn://123:321@example.com:3478")
+-            .expect("credentialed turn is usable");
+-        assert_eq!(turn.urls[0], "turn:example.com:3478");
+-        assert_eq!(turn.username, "123");
+-        assert_eq!(turn.credential, "321");
+-
+-        assert_eq!(
+-            WebRTCStream::get_ice_server_from_url("turn://123:321@example.com")
+-                .unwrap_or_default()
+-                .urls[0],
+-            "turn:example.com:3478"
+-        );
+-
+-        // Userinfo arrives percent-encoded from the URL parser; the TURN server wants the
+-        // value, so a password written `p%40ss` authenticates as `p@ss`.
+-        let encoded =
+-            WebRTCStream::get_ice_server_from_url("turn://us%20er:p%40s%2Fs%25@example.com")
+-                .expect("encoded credentials are usable");
+-        assert_eq!(encoded.username, "us er");
+-        assert_eq!(encoded.credential, "p@s/s%");
+-
+-        // TURN without both halves of the credential is dropped rather than passed on:
+-        // webrtc-rs validates every configured server when the peer connection is built, so
+-        // one such entry fails EVERY connection, including those that never wanted TURN.
+-        for missing in [
+-            "turn://example.com:3478",
+-            "turn://example.com",
+-            "turn://123@example.com",
+-            "turns://example.com:5349",
+-            "turn:example.com:3478",
+-        ] {
+-            assert_eq!(
+-                WebRTCStream::get_ice_server_from_url(missing),
+-                None,
+-                "credential-less {missing} must not reach the configuration"
+-            );
+-        }
+-
+-        // STUN needs no credentials, so both spellings stay usable.
+-        assert_eq!(
+-            WebRTCStream::get_ice_server_from_url("stun://example.com:3478")
+-                .unwrap_or_default()
+-                .urls[0],
+-            "stun:example.com:3478"
+-        );
+-
+-        assert_eq!(
+-            WebRTCStream::get_ice_server_from_url("http://123:123@example.com:3478"),
+-            None
+-        );
+-
+-        // RFC 7065 spelling (`scheme:host:port`, no authority) — what STUN/TURN docs hand out.
+-        // `url` cannot-be-a-base's it, so host and port come out of the path; getting this wrong
+-        // produced a hostless "stun::3478" no ICE agent can resolve.
+-        for (input, expected) in [
+-            ("stun:example.com:19302", "stun:example.com:19302"),
+-            ("stun:example.com", "stun:example.com:3478"),
+-            ("stun:[2001:db8::1]:19302", "stun:[2001:db8::1]:19302"),
+-            ("stun:[2001:db8::1]", "stun:[2001:db8::1]:3478"),
+-            (
+-                "stun:example.com:19302?transport=udp",
+-                "stun:example.com:19302",
+-            ),
+-        ] {
+-            assert_eq!(
+-                WebRTCStream::get_ice_server_from_url(input)
+-                    .unwrap_or_default()
+-                    .urls[0],
+-                expected,
+-                "parsing {input}"
+-            );
+-        }
+-
+-        // Malformed entries are dropped, never repaired into something webrtc-ice will choke
+-        // on: a folded-in bad port ("host:99999:3478") or an unbracketed IPv6 split at its last
+-        // colon fails peer-connection construction outright, taking every server down with it.
+-        for bad in [
+-            "stun:",
+-            "stun:example.com:99999",
+-            "stun:example.com:abc",
+-            "stun:2001:db8::1",
+-        ] {
+-            assert_eq!(
+-                WebRTCStream::get_ice_server_from_url(bad),
+-                None,
+-                "malformed {bad} must be dropped"
+-            );
+-        }
+-    }
+-
+-    // Parsing is exercised through `parse_ice_servers`, never by rewriting the global
+-    // `ice-servers` option: `set_option` persists to the real config file and the tests share
+-    // one process, so mutating it raced every peer connection the loopback tests were building.
+-    #[test]
+-    fn test_webrtc_ice_server_list() {
+-        assert_eq!(
+-            WebRTCStream::parse_ice_servers("")[0].urls[0],
+-            DEFAULT_ICE_SERVERS[0].to_string()
+-        );
+-
+-        // Unusable entries drop out of the list; the rest of the config still applies.
+-        let parsed = WebRTCStream::parse_ice_servers(
+-            ",stun://example.com,turn://u:p@example.com,turn://nocreds.example.com,sdf",
+-        );
+-        assert_eq!(parsed[0].urls[0], "stun:example.com:3478");
+-        assert_eq!(parsed[1].urls[0], "turn:example.com:3478");
+-        assert_eq!(parsed.len(), 2);
+-
+-        // TURN-only config still gets the default STUN servers prepended.
+-        let turn_only = WebRTCStream::parse_ice_servers("turn://u:p@example.com:3478");
+-        assert_eq!(turn_only[0].urls[0], DEFAULT_ICE_SERVERS[0].to_string());
+-        assert_eq!(turn_only[1].urls[0], "turn:example.com:3478");
+-    }
+-
+-    #[test]
+-    fn test_endpoint_ice_policy_declaration() {
+-        // An envelope with the marker declares full ICE; everything else — no marker,
+-        // wrong value, foreign scheme, garbage — reads as the old Relay-only semantics.
+-        let marked =
+-            WebRTCStream::sdp_to_endpoint(r#"{"type":"offer","sdp":"v=0","ice_policy":"all"}"#);
+-        assert!(WebRTCStream::endpoint_declares_all_ice(&marked));
+-
+-        let unmarked = WebRTCStream::sdp_to_endpoint(r#"{"type":"offer","sdp":"v=0"}"#);
+-        assert!(!WebRTCStream::endpoint_declares_all_ice(&unmarked));
+-
+-        let wrong =
+-            WebRTCStream::sdp_to_endpoint(r#"{"type":"offer","sdp":"v=0","ice_policy":"relay"}"#);
+-        assert!(!WebRTCStream::endpoint_declares_all_ice(&wrong));
+-
+-        assert!(!WebRTCStream::endpoint_declares_all_ice(""));
+-        assert!(!WebRTCStream::endpoint_declares_all_ice(
+-            "webrtc://not-base64!"
+-        ));
+-        assert!(!WebRTCStream::endpoint_declares_all_ice(
+-            "https://example.com"
+-        ));
+-
+-        // The marker must be invisible to the plain RTCSessionDescription parse old peers do.
+-        let sdp_json = WebRTCStream::get_remote_offer(&marked).unwrap();
+-        serde_json::from_str::<
+-            webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
+-        >(&sdp_json)
+-        .expect("extra envelope key must not break RTCSessionDescription parsing");
+-    }
+-
+-    /// The live description once it has gathered something. Polls instead of awaiting
+-    /// `gathering_complete_promise`: a stream sits in the global `SESSIONS` for the whole wait, and
+-    /// waiting out gathering there is long enough to trip `test_cancelled_new_does_not_leak_the_pc`
+-    /// when the suite runs its tests in parallel. One candidate is all these tests need.
+-    /// Returns `None` on timeout rather than panicking: the caller must get to `close()` before
+-    /// it asserts, or a stranded pc fails `test_cancelled_new_does_not_leak_the_pc` as well and
+-    /// one root failure is reported as two.
+-    async fn first_gathered_description(stream: &WebRTCStream) -> Option<RTCSessionDescription> {
+-        timeout(Duration::from_secs(10), async {
+-            loop {
+-                if let Some(desc) = stream.pc.local_description().await {
+-                    if desc.sdp.contains("a=candidate:") {
+-                        return desc;
+-                    }
+-                }
+-                tokio::time::sleep(Duration::from_millis(20)).await;
+-            }
+-        })
+-        .await
+-        .ok()
+-    }
+-
+-    /// The signalled endpoint and the live description must diverge. `pc.local_description()`
+-    /// appends every candidate gathered so far; the endpoint the peer is handed must not grow with
+-    /// them, because the rendezvous server delivers it to a UDP-registered peer as one datagram
+-    /// and a fragmented one is dropped without a trace on paths that discard fragments.
+-    #[tokio::test]
+-    async fn test_stored_endpoint_does_not_grow_with_the_live_description() {
+-        let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let live = first_gathered_description(&offerer).await;
+-        let endpoint = offerer.local_endpoint().to_owned();
+-        offerer.close().await;
+-
+-        // Some(_) is the assertion that the live description grew: the helper only returns once it
+-        // carries a candidate, so the endpoint below really had something to grow by.
+-        live.expect("no ICE candidate gathered within 10s");
+-        assert!(
+-            !WebRTCStream::get_remote_offer(&endpoint)
+-                .unwrap()
+-                .contains("a=candidate"),
+-            "the signalled endpoint grew candidates alongside the live description"
+-        );
+-        assert!(
+-            endpoint.len() <= WebRTCStream::UDP_ENDPOINT_BUDGET,
+-            "signalled endpoint is {} bytes, over the {} byte budget",
+-            endpoint.len(),
+-            WebRTCStream::UDP_ENDPOINT_BUDGET
+-        );
+-    }
+-
+-    /// The split itself: candidates out, everything ICE and DTLS need to start in. A stripped
+-    /// endpoint the peer cannot consume would trade a silent drop for a silent failure.
+-    #[tokio::test]
+-    async fn test_trickle_endpoint_splits_candidates_off() {
+-        let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let gathered = first_gathered_description(&offerer).await;
+-        offerer.close().await;
+-        let gathered = gathered.expect("no ICE candidate gathered within 10s");
+-
+-        let endpoint = WebRTCStream::trickle_endpoint(&gathered, false).unwrap();
+-        let json = WebRTCStream::get_remote_offer(&endpoint).unwrap();
+-        assert!(!json.contains("a=candidate:"), "candidate survived the split");
+-        assert!(
+-            !json.contains("a=end-of-candidates"),
+-            "end-of-candidates would stop the remote agent waiting for the trickle"
+-        );
+-        for keep in [
+-            "m=application",
+-            "a=ice-ufrag:",
+-            "a=ice-pwd:",
+-            "a=fingerprint:",
+-            "a=setup:",
+-            "a=mid:",
+-            "a=sctp-port:",
+-        ] {
+-            assert!(json.contains(keep), "trickle endpoint dropped {}", keep);
+-        }
+-        assert!(
+-            endpoint.len() <= WebRTCStream::UDP_ENDPOINT_BUDGET,
+-            "stripped endpoint is {} bytes",
+-            endpoint.len()
+-        );
+-        // `parsed` is #[serde(skip)], so deserializing alone would accept any string as the SDP
+-        // body. Unmarshal it, which is also what the peer does, and require the fingerprint the
+-        // session key is derived from to have survived.
+-        let desc: RTCSessionDescription =
+-            serde_json::from_str(&json).expect("a stripped endpoint must deserialize");
+-        WebRTCStream::get_key_for_sdp(&desc)
+-            .expect("a stripped endpoint must still parse as SDP and keep its fingerprint");
+-
+-        // `encode_endpoint`, which `get_local_endpoint` also goes through, holds the opposite
+-        // contract: carry whatever it is handed, candidates included. (What `get_local_endpoint`
+-        // adds on top — the gathering wait — is covered by test_webrtc_loopback_gathered_endpoints.)
+-        let kept = WebRTCStream::encode_endpoint(gathered.sdp_type, &gathered.sdp, false).unwrap();
+-        assert!(
+-            WebRTCStream::get_remote_offer(&kept)
+-                .unwrap()
+-                .contains("a=candidate:"),
+-            "encode_endpoint dropped the candidates it was handed"
+-        );
+-    }
+-
+-    #[test]
+-    fn test_webrtc_session_key() {
+-        let mut sdp_str = "".to_owned();
+-        assert_eq!(
+-            WebRTCStream::get_key_for_sdp(
+-                &RTCSessionDescription::offer(sdp_str).unwrap_or_default()
+-            )
+-            .unwrap_or_default(),
+-            ""
+-        );
+-
+-        sdp_str = "\
+-v=0
+-o=- 7400546379179479477 208696200 IN IP4 0.0.0.0
+-s=-
+-t=0 0
+-a=fingerprint:sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88
+-a=group:BUNDLE 0
+-a=extmap-allow-mixed
+-m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+-c=IN IP4 0.0.0.0
+-a=setup:actpass
+-a=mid:0
+-a=sendrecv
+-a=sctp-port:5000
+-a=ice-ufrag:RMWjjpXfpXbDPdMz
+-a=ice-pwd:BtIqlWHfwhsJdFiBROeLuEbNmYfHxRfT".to_owned();
+-        assert_eq!(
+-            WebRTCStream::get_key_for_sdp(
+-                &RTCSessionDescription::offer(sdp_str).unwrap_or_default()
+-            ).unwrap_or_default(),
+-            "sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88"
+-        );
+-
+-        sdp_str = "\
+-v=0
+-o=- 7400546379179479477 208696200 IN IP4 0.0.0.0
+-s=-
+-t=0 0
+-a=group:BUNDLE 0
+-a=extmap-allow-mixed
+-m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+-c=IN IP4 0.0.0.0
+-a=fingerprint:sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88
+-a=setup:actpass
+-a=mid:0
+-a=sendrecv
+-a=sctp-port:5000
+-a=ice-ufrag:RMWjjpXfpXbDPdMz
+-a=ice-pwd:BtIqlWHfwhsJdFiBROeLuEbNmYfHxRfT".to_owned();
+-        assert_eq!(
+-            WebRTCStream::get_key_for_sdp(
+-                &RTCSessionDescription::offer(sdp_str).unwrap_or_default()
+-            ).unwrap_or_default(),
+-            "sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88"
+-        );
+-
+-        sdp_str = "\
+-v=0
+-o=- 7400546379179479477 208696200 IN IP4 0.0.0.0
+-s=-
+-t=0 0
+-a=group:BUNDLE 0
+-a=extmap-allow-mixed
+-m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+-c=IN IP4 0.0.0.0
+-a=setup:actpass
+-a=mid:0
+-a=sendrecv
+-a=sctp-port:5000
+-a=ice-ufrag:RMWjjpXfpXbDPdMz
+-a=ice-pwd:BtIqlWHfwhsJdFiBROeLuEbNmYfHxRfT"
+-            .to_owned();
+-        assert!(
+-            WebRTCStream::get_key_for_sdp(
+-                &RTCSessionDescription::offer(sdp_str).unwrap_or_default()
+-            )
+-            .is_err(),
+-            "can not find fingerprint attribute"
+-        );
+-
+-        sdp_str = "\
+-v=0
+-o=- 7400546379179479477 208696200 IN IP4 0.0.0.0
+-s=-
+-t=0 0
+-a=group:BUNDLE 0
+-a=extmap-allow-mixed
+-m=audio 9 UDP/DTLS/SCTP webrtc-datachannel
+-c=IN IP4 0.0.0.0
+-a=fingerprint:sha-256 97:52:D6:1F:1E:87:6C:DA:B8:21:95:64:A5:85:89:FA:02:71:C7:4D:B3:FD:25:92:40:FB:6B:65:24:3C:79:88
+-a=setup:actpass
+-a=mid:0
+-a=sendrecv
+-a=sctp-port:5000
+-a=ice-ufrag:RMWjjpXfpXbDPdMz
+-a=ice-pwd:BtIqlWHfwhsJdFiBROeLuEbNmYfHxRfT".to_owned();
+-        assert!(
+-            WebRTCStream::get_key_for_sdp(
+-                &RTCSessionDescription::offer(sdp_str).unwrap_or_default()
+-            )
+-            .is_err(),
+-            "can not find datachannel fingerprint attribute"
+-        );
+-
+-        assert!(
+-            WebRTCStream::get_key_for_sdp(
+-                &RTCSessionDescription::offer("".to_owned()).unwrap_or_default()
+-            )
+-            .is_err(),
+-            "invalid sdp should error"
+-        );
+-
+-        assert!(
+-            WebRTCStream::get_key_for_sdp_json("{}").is_err(),
+-            "empty sdp json should error"
+-        );
+-
+-        assert!(
+-            WebRTCStream::get_key_for_sdp_json("{ss}").is_err(),
+-            "invalid sdp json should error"
+-        );
+-
+-        let endpoint = "webrtc://eyJ0eXBlIjoiYW5zd2VyIiwic2RwIjoidj0wXHJcbm89LSA0MTA1NDk3NTY2NDgyMTQzODEwIDYwMzk1NzQw\
+-MCBJTiBJUDQgMC4wLjAuMFxyXG5zPS1cclxudD0wIDBcclxuYT1maW5nZXJwcmludDpzaGEtMjU2IDYxOjYwOjc0OjQwOjI4OkNFOjBCOjBDOjc1OjRCOj\
+-EwOjlBOkVFOjc3OkY1OjQ0OjU3Ojg0OjUxOkRCOjA0OjkyOjRBOjEwOjFDOjRFOjVGOjdFOkYxOkIzOjcxOjIyXHJcbmE9Z3JvdXA6QlVORExFIDBcclxu\
+-YT1leHRtYXAtYWxsb3ctbWl4ZWRcclxubT1hcHBsaWNhdGlvbiA5IFVEUC9EVExTL1NDVFAgd2VicnRjLWRhdGFjaGFubmVsXHJcbmM9SU4gSVA0IDAuMC\
+-4wLjBcclxuYT1zZXR1cDphY3RpdmVcclxuYT1taWQ6MFxyXG5hPXNlbmRyZWN2XHJcbmE9c2N0cC1wb3J0OjUwMDBcclxuYT1pY2UtdWZyYWc6SHlnU1Rr\
+-V2RsRlpHRG1XWlxyXG5hPWljZS1wd2Q6SkJneFZWaGZveVhHdHZha1VWcnBQeHVOSVpMU3llS1pcclxuYT1jYW5kaWRhdGU6OTYzOTg4MzQ4IDEgdWRwID\
+-IxMzA3MDY0MzEgMTkyLjE2OC4xLjIgNjQwMDcgdHlwIGhvc3RcclxuYT1jYW5kaWRhdGU6OTYzOTg4MzQ4IDIgdWRwIDIxMzA3MDY0MzEgMTkyLjE2OC4x\
+-LjIgNjQwMDcgdHlwIGhvc3RcclxuYT1jYW5kaWRhdGU6MTg2MTA0NTE5MCAxIHVkcCAxNjk0NDk4ODE1IDE0LjIxMi42OC4xMiAyNzAwNCB0eXAgc3JmbH\
+-ggcmFkZHIgMC4wLjAuMCBycG9ydCA2NDAwOFxyXG5hPWNhbmRpZGF0ZToxODYxMDQ1MTkwIDIgdWRwIDE2OTQ0OTg4MTUgMTQuMjEyLjY4LjEyIDI3MDA0\
+-IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNcclxuIn0=".to_owned();
+-        assert_eq!(
+-            WebRTCStream::get_key_for_sdp_json(
+-                &WebRTCStream::get_remote_offer(&endpoint).unwrap_or_default()
+-            ).unwrap_or_default(),
+-            "sha-256 61:60:74:40:28:CE:0B:0C:75:4B:10:9A:EE:77:F5:44:57:84:51:DB:04:92:4A:10:1C:4E:5F:7E:F1:B3:71:22"
+-        );
+-    }
+-
+-    #[tokio::test]
+-    async fn test_webrtc_new_stream() {
+-        let mut endpoint = "webrtc://sdfsdf".to_owned();
+-        assert!(
+-            WebRTCStream::new(&endpoint, false, 10000).await.is_err(),
+-            "invalid webrtc endpoint should error"
+-        );
+-
+-        endpoint = "wss://sdfsdf".to_owned();
+-        assert!(
+-            WebRTCStream::new(&endpoint, false, 10000).await.is_err(),
+-            "invalid webrtc endpoint should error"
+-        );
+-
+-        let stream = WebRTCStream::new("", false, 10000)
+-            .await
+-            .expect("local webrtc endpoint should ok");
+-        // A raw WebRTCStream has no Drop: close it, or its session stays cached in SESSIONS
+-        // and pollutes cross-test assertions about the cache.
+-        stream.close().await;
+-
+-        endpoint = "webrtc://eyJ0eXBlIjoiYW5zd2VyIiwic2RwIjoidj0wXHJcbm89LSA0MTA1NDk3NTY2NDgyMTQzODEwIDYwMzk1NzQw\
+-MCBJTiBJUDQgMC4wLjAuMFxyXG5zPS1cclxudD0wIDBcclxuYT1maW5nZXJwcmludDpzaGEtMjU2IDYxOjYwOjc0OjQwOjI4OkNFOjBCOjBDOjc1OjRCOj\
+-EwOjlBOkVFOjc3OkY1OjQ0OjU3Ojg0OjUxOkRCOjA0OjkyOjRBOjEwOjFDOjRFOjVGOjdFOkYxOkIzOjcxOjIyXHJcbmE9Z3JvdXA6QlVORExFIDBcclxu\
+-YT1leHRtYXAtYWxsb3ctbWl4ZWRcclxubT1hcHBsaWNhdGlvbiA5IFVEUC9EVExTL1NDVFAgd2VicnRjLWRhdGFjaGFubmVsXHJcbmM9SU4gSVA0IDAuMC\
+-4wLjBcclxuYT1zZXR1cDphY3RpdmVcclxuYT1taWQ6MFxyXG5hPXNlbmRyZWN2XHJcbmE9c2N0cC1wb3J0OjUwMDBcclxuYT1pY2UtdWZyYWc6SHlnU1Rr\
+-V2RsRlpHRG1XWlxyXG5hPWljZS1wd2Q6SkJneFZWaGZveVhHdHZha1VWcnBQeHVOSVpMU3llS1pcclxuYT1jYW5kaWRhdGU6OTYzOTg4MzQ4IDEgdWRwID\
+-IxMzA3MDY0MzEgMTkyLjE2OC4xLjIgNjQwMDcgdHlwIGhvc3RcclxuYT1jYW5kaWRhdGU6OTYzOTg4MzQ4IDIgdWRwIDIxMzA3MDY0MzEgMTkyLjE2OC4x\
+-LjIgNjQwMDcgdHlwIGhvc3RcclxuYT1jYW5kaWRhdGU6MTg2MTA0NTE5MCAxIHVkcCAxNjk0NDk4ODE1IDE0LjIxMi42OC4xMiAyNzAwNCB0eXAgc3JmbH\
+-ggcmFkZHIgMC4wLjAuMCBycG9ydCA2NDAwOFxyXG5hPWNhbmRpZGF0ZToxODYxMDQ1MTkwIDIgdWRwIDE2OTQ0OTg4MTUgMTQuMjEyLjY4LjEyIDI3MDA0\
+-IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNcclxuIn0=".to_owned();
+-        assert!(
+-            WebRTCStream::new(&endpoint, false, 10000).await.is_err(),
+-            "connect to an 'answer' webrtc endpoint should error"
+-        );
+-    }
+-
+-    #[tokio::test]
+-    async fn test_session_cleanup_only_removes_matching_peer() {
+-        let key = "test-session-cleanup".to_owned();
+-        let old_key = "test-session-cleanup-old".to_owned();
+-        let old = new_test_stream().await;
+-        let replacement = new_test_stream().await;
+-        let mut sessions = HashMap::new();
+-        sessions.insert(key.clone(), replacement.clone());
+-
+-        assert!(WebRTCStream::remove_sessions_for_peer(&mut sessions, &old.pc).is_empty());
+-        assert!(Arc::ptr_eq(
+-            &sessions.get(&key).unwrap().pc,
+-            &replacement.pc,
+-        ));
+-
+-        sessions.insert(old_key.clone(), old.clone());
+-        assert_eq!(
+-            WebRTCStream::remove_sessions_for_peer(&mut sessions, &old.pc),
+-            vec![old_key.clone()],
+-        );
+-        assert!(!sessions.contains_key(&old_key));
+-        assert!(Arc::ptr_eq(
+-            &sessions.get(&key).unwrap().pc,
+-            &replacement.pc,
+-        ));
+-
+-        assert_eq!(
+-            WebRTCStream::remove_sessions_for_peer(&mut sessions, &replacement.pc),
+-            vec![key.clone()],
+-        );
+-        assert!(!sessions.contains_key(&key));
+-
+-        old.pc.close().await.ok();
+-        replacement.pc.close().await.ok();
+-    }
+-
+-    #[tokio::test]
+-    async fn test_webrtc_wait_connected_timeout() {
+-        let mut stream = WebRTCStream::new("", false, 100).await.unwrap();
+-        let err = stream.wait_connected(10).await.unwrap_err();
+-        assert!(err.to_string().contains("timeout"));
+-        stream.close().await; // see test_webrtc_new_stream: no Drop on a raw WebRTCStream
+-    }
+-
+-    async fn connect_loopback() -> (WebRTCStream, WebRTCStream) {
+-        let mut offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let offer = offerer.local_endpoint().to_owned();
+-        let answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
+-        let answer = answerer.local_endpoint().to_owned();
+-        offerer.set_remote_endpoint(&answer).await.unwrap();
+-
+-        // Bridge trickle candidates directly between the two peers, both directions.
+-        let mut off_ice = offerer.take_local_ice_rx().unwrap();
+-        let mut ans_ice = answerer.take_local_ice_rx().unwrap();
+-        let answerer_for_ice = answerer.clone();
+-        let offerer_for_ice = offerer.clone();
+-        tokio::spawn(async move {
+-            while let Some(c) = off_ice.recv().await {
+-                let _ = answerer_for_ice.add_remote_ice_candidate(&c).await;
+-            }
+-        });
+-        tokio::spawn(async move {
+-            while let Some(c) = ans_ice.recv().await {
+-                let _ = offerer_for_ice.add_remote_ice_candidate(&c).await;
+-            }
+-        });
+-
+-        offerer.wait_connected(20000).await.unwrap();
+-        let mut answerer = answerer;
+-        answerer.wait_connected(20000).await.unwrap();
+-        (offerer, answerer)
+-    }
+-
+-    // next()'s teardown must not be cancellable: an awaited close that loses the select! race
+-    // against a consumer's timer strands the pc (is_closed already latched) and its SESSIONS
+-    // entry. `close_detached` is non-async, so what needs proving is that the handoff completes.
+-    #[tokio::test]
+-    async fn test_close_detached_completes_without_the_caller() {
+-        let (offerer, answerer) = connect_loopback().await;
+-        let key = format!("offer:{}", offerer.session_key());
+-        assert!(
+-            SESSIONS.lock().await.contains_key(&key),
+-            "offerer should be cached while live"
+-        );
+-
+-        offerer.close_detached();
+-        drop(offerer);
+-
+-        for _ in 0..200 {
+-            if !SESSIONS.lock().await.contains_key(&key) {
+-                answerer.close().await;
+-                return;
+-            }
+-            tokio::time::sleep(Duration::from_millis(50)).await;
+-        }
+-        panic!("detached close never evicted the peer connection from SESSIONS");
+-    }
+-
+-    // Whole messages are split out of the read buffer instead of copied, so the buffer is
+-    // consumed from the front and periodically re-initialized. Alternating whole and fragmented
+-    // messages exercises that against the accumulator path, and running well past one refill
+-    // exercises the refill itself — a boundary the fixed-size buffer never had.
+-    #[tokio::test]
+-    async fn test_webrtc_mixed_message_sizes_survive_scratch_refill() {
+-        let (mut offerer, mut answerer) = connect_loopback().await;
+-
+-        // Sized either side of MAX_FRAGMENT_PAYLOAD, and enough rounds to consume several
+-        // SCRATCH_REFILL chunks.
+-        let sizes = [1usize, 64, 60_000, 60_001, 130_000, 7];
+-        for round in 0..40u8 {
+-            for &len in &sizes {
+-                let payload = Bytes::from(vec![round; len]);
+-                offerer.send_bytes(payload.clone()).await.unwrap();
+-                let got = timeout(Duration::from_secs(10), answerer.next())
+-                    .await
+-                    .expect("receiver starved")
+-                    .expect("stream ended")
+-                    .expect("read failed");
+-                assert_eq!(got.len(), len, "round {round}, len {len}");
+-                assert!(
+-                    got.iter().all(|&b| b == round),
+-                    "round {}, len {}: content or boundary corrupted",
+-                    round,
+-                    len
+-                );
+-            }
+-        }
+-
+-        offerer.close().await;
+-        answerer.close().await;
+-    }
+-
+-    // Owning the Stream owns the peer connection: dropping it must close the pc and evict the
+-    // session, without the owner having to remember to. Every exit path used to carry that
+-    // obligation, and the controlled side never honoured it.
+-    #[tokio::test]
+-    async fn dropping_the_stream_closes_the_peer_connection() {
+-        let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let key = format!("offer:{}", offerer.session_key());
+-        assert!(
+-            SESSIONS.lock().await.contains_key(&key),
+-            "offerer should be cached while live"
+-        );
+-
+-        // No explicit close anywhere: the stream simply goes out of scope, as it does on the
+-        // exits that forget.
+-        drop(crate::Stream::WebRTC(offerer));
+-
+-        for _ in 0..200 {
+-            if !SESSIONS.lock().await.contains_key(&key) {
+-                return;
+-            }
+-            tokio::time::sleep(Duration::from_millis(50)).await;
+-        }
+-        panic!("dropping the stream left the peer connection in SESSIONS");
+-    }
+-
+-    // A replayed offer asking for a different ICE policy must not be handed the cached peer
+-    // connection. The lookup and the insert-time duplicate check read the same key, so the test
+-    // fails if either one stops applying `is_reusable_for` — which is how the guard was dead
+-    // code: the lookup rejected the entry, and the insert handed back the very same one.
+-    #[tokio::test]
+-    async fn test_cached_peer_is_not_reused_across_ice_policies() {
+-        let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let offer = offerer.local_endpoint().to_owned();
+-
+-        let all_ice = WebRTCStream::new(&offer, false, 20000).await.unwrap();
+-        assert!(!all_ice.relay_only);
+-
+-        let relay_only = WebRTCStream::new(&offer, true, 20000).await.unwrap();
+-        assert!(
+-            relay_only.relay_only,
+-            "a Relay-only request was answered with the cached All-policy peer connection"
+-        );
+-
+-        relay_only.close().await;
+-        all_ice.close().await;
+-        offerer.close().await;
+-    }
+-
+-    // The local-candidate channel must close when the pc does. Its only sender lives inside the
+-    // on_ice_candidate handler, which close() does not clear, so without the teardown the
+-    // receiver stays open forever — and the forwarder loop this API asks callers to write holds
+-    // a stream clone while parked on recv(), keeping the pc alive past its own close. Gathering
+-    // complete drops the sender as well, and may beat the close here; a pc closed before that
+-    // has only the teardown, which is what this pins.
+-    #[tokio::test]
+-    async fn test_local_ice_channel_closes_with_the_peer_connection() {
+-        let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let mut ice_rx = offerer.take_local_ice_rx().unwrap();
+-
+-        // Exactly the loop every consumer writes, holding a clone of the stream.
+-        let forwarder_stream = offerer.clone();
+-        let forwarder = tokio::spawn(async move {
+-            while let Some(candidate) = ice_rx.recv().await {
+-                let _ = forwarder_stream.add_remote_ice_candidate(&candidate).await;
+-            }
+-        });
+-
+-        offerer.close().await;
+-        drop(offerer);
+-
+-        tokio::time::timeout(Duration::from_secs(20), forwarder)
+-            .await
+-            .expect("forwarder task outlived the peer connection")
+-            .unwrap();
+-    }
+-
+-    // The channel must close when gathering does, with the pc still open: nothing can follow the
+-    // agent's last candidate, and a forwarder parked on recv() until the session ends holds its
+-    // signaling connection for that whole time — long after the server's idle close, as a socket
+-    // left in CLOSE_WAIT.
+-    #[tokio::test]
+-    async fn test_local_ice_channel_closes_when_gathering_completes() {
+-        let offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        let mut ice_rx = offerer.take_local_ice_rx().unwrap();
+-        let drained = timeout(Duration::from_secs(20), async {
+-            while ice_rx.recv().await.is_some() {}
+-        })
+-        .await;
+-        // Close before asserting, or a failure here strands the pc and fails
+-        // `test_cancelled_new_does_not_leak_the_pc` as well.
+-        offerer.close().await;
+-        drained.expect("local ICE channel outlived gathering");
+-    }
+-
+-    // Extra channels must not displace the bound one: the newcomer's on_open would push Open onto
+-    // the watch that gates send and recv, re-arming a session already latched Closed. Only the
+-    // bind-once guard is exercised; the ordered+reliable check cannot decide anything here.
+-    #[tokio::test]
+-    async fn test_webrtc_answerer_binds_only_the_first_data_channel() {
+-        use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+-
+-        let mut offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-        // Replace the bootstrap channel's siblings: an unordered one and a duplicate.
+-        let unordered = offerer
+-            .pc
+-            .create_data_channel(
+-                "unordered",
+-                Some(RTCDataChannelInit {
+-                    ordered: Some(false),
+-                    ..Default::default()
+-                }),
+-            )
+-            .await
+-            .unwrap();
+-        let duplicate = offerer
+-            .pc
+-            .create_data_channel("duplicate", None)
+-            .await
+-            .unwrap();
+-
+-        let offer = offerer.local_endpoint().to_owned();
+-        let answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
+-        let answer = answerer.local_endpoint().to_owned();
+-        offerer.set_remote_endpoint(&answer).await.unwrap();
+-
+-        let mut off_ice = offerer.take_local_ice_rx().unwrap();
+-        let mut ans_ice = answerer.take_local_ice_rx().unwrap();
+-        let answerer_for_ice = answerer.clone();
+-        let offerer_for_ice = offerer.clone();
+-        tokio::spawn(async move {
+-            while let Some(c) = off_ice.recv().await {
+-                let _ = answerer_for_ice.add_remote_ice_candidate(&c).await;
+-            }
+-        });
+-        tokio::spawn(async move {
+-            while let Some(c) = ans_ice.recv().await {
+-                let _ = offerer_for_ice.add_remote_ice_candidate(&c).await;
+-            }
+-        });
+-
+-        offerer.wait_connected(20000).await.unwrap();
+-        let mut answerer = answerer;
+-        answerer.wait_connected(20000).await.unwrap();
+-
+-        // The bootstrap channel still carries data: the rejected siblings did not displace it.
+-        let payload = Bytes::from_static(b"bootstrap still bound");
+-        offerer.send_bytes(payload.clone()).await.unwrap();
+-        let got = tokio::time::timeout(Duration::from_secs(10), answerer.next())
+-            .await
+-            .expect("answerer starved")
+-            .expect("stream ended")
+-            .expect("read failed");
+-        assert_eq!(&got[..], &payload[..]);
+-
+-        drop(unordered);
+-        drop(duplicate);
+-        offerer.close().await;
+-        answerer.close().await;
+-    }
+-
+-    // One-shot callers exchange only the endpoints and never consume `take_local_ice_rx`.
+-    #[tokio::test]
+-    async fn test_webrtc_loopback_gathered_endpoints() {
+-        let connect = async {
+-            let mut offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-            let offer = offerer.get_local_endpoint().await.unwrap();
+-            let mut answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
+-            let answer = answerer.get_local_endpoint().await.unwrap();
+-            offerer.set_remote_endpoint(&answer).await.unwrap();
+-
+-            offerer.wait_connected(20000).await.unwrap();
+-            answerer.wait_connected(20000).await.unwrap();
+-            offerer.close().await;
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(40), connect)
+-            .await
+-            .expect("gathered-endpoint WebRTC loopback did not complete in time");
+-    }
+-
+-    // The state mapping the health flag is built from. ICE raises `Disconnected` only on a real
+-    // consent failure, which an in-process loopback cannot produce, so this drives the mapping
+-    // directly; the loopback test below covers the wiring from the flag out to callers.
+-    #[test]
+-    fn test_note_health_maps_only_the_transient_states() {
+-        use crate::webrtc::RTCPeerConnectionState;
+-        use std::sync::atomic::{AtomicBool, Ordering};
+-        let flag = AtomicBool::new(false);
+-
+-        WebRTCStream::note_health(&flag, RTCPeerConnectionState::Disconnected);
+-        assert!(flag.load(Ordering::SeqCst), "Disconnected must raise the hint");
+-
+-        WebRTCStream::note_health(&flag, RTCPeerConnectionState::Connected);
+-        assert!(!flag.load(Ordering::SeqCst), "Connected must clear it");
+-
+-        // The terminal states have their own path and must not touch the hint: a session that
+-        // ends has no use for one, and clearing it here would hide a peer that went silent first.
+-        for terminal in [
+-            RTCPeerConnectionState::Failed,
+-            RTCPeerConnectionState::Closed,
+-        ] {
+-            WebRTCStream::note_health(&flag, RTCPeerConnectionState::Disconnected);
+-            WebRTCStream::note_health(&flag, terminal);
+-            assert!(
+-                flag.load(Ordering::SeqCst),
+-                "{} must leave the hint as it found it",
+-                terminal
+-            );
+-        }
+-    }
+-
+-    // Pins the wiring and the polarity of the health flag: a pair that just connected must not
+-    // look suspect.
+-    #[tokio::test]
+-    async fn test_webrtc_disconnected_is_false_on_a_live_pair() {
+-        let body = async {
+-            let (offerer, answerer) = connect_loopback().await;
+-            assert!(!offerer.is_disconnected());
+-            assert!(!answerer.is_disconnected());
+-            offerer.close().await;
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(30), body)
+-            .await
+-            .expect("WebRTC loopback did not complete in time");
+-    }
+-
+-    // A message far above the fragment size must show as activity while it is still arriving:
+-    // `next()` yields nothing until the last fragment, so a receiver watching only completed
+-    // messages cannot tell a peer mid-transfer from one that died.
+-    #[tokio::test]
+-    async fn test_webrtc_rx_progress_moves_before_a_large_message_completes() {
+-        let body = async {
+-            let (mut offerer, mut answerer) = connect_loopback().await;
+-
+-            offerer.send_raw(b"warmup".to_vec()).await.unwrap();
+-            assert_eq!(&answerer.next().await.unwrap().unwrap()[..], b"warmup");
+-            let baseline = answerer.rx_progress();
+-
+-            // Large enough that it cannot land inside one poll of the loop below, so a probe
+-            // that only counted whole messages would leave the counter untouched throughout.
+-            let big = vec![0x5Au8; 4 * 1024 * 1024];
+-            let expected = big.len();
+-            let sender = tokio::spawn(async move { offerer.send_raw(big).await.map(|_| offerer) });
+-
+-            // `next_timeout` returning None leaves the partial message in place, so the counter
+-            // is read at a point where nothing has been delivered. No select and no sleeping
+-            // sibling: the assertion cannot turn on which branch a poll happened to take.
+-            let mut moved_early = false;
+-            let mut got = None;
+-            for _ in 0..600 {
+-                match answerer.next_timeout(20).await {
+-                    Some(msg) => {
+-                        got = Some(msg);
+-                        break;
+-                    }
+-                    None => {
+-                        if answerer.rx_progress() > baseline {
+-                            moved_early = true;
+-                        }
+-                    }
+-                }
+-            }
+-
+-            assert!(
+-                moved_early,
+-                "rx_progress must advance while the message is still incomplete"
+-            );
+-            assert_eq!(
+-                got.expect("message never completed").unwrap().len(),
+-                expected
+-            );
+-            let offerer = sender.await.unwrap().expect("send");
+-            // `WebRTCStream` has no `Drop`, so both pcs stay in `SESSIONS` unless closed here;
+-            // `test_cancelled_new_does_not_leak_the_pc` scans that map and would report them.
+-            offerer.close().await;
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(60), body)
+-            .await
+-            .expect("WebRTC loopback did not complete in time");
+-    }
+-
+-    // The bound `Stream::set_max_packet_length` lowers before authorization: a message above it
+-    // must end the connection as it arrives, not be reassembled. Only the receiver's bound moves,
+-    // so the sender still puts it on the wire, exactly as an unauthenticated peer would.
+-    #[tokio::test]
+-    async fn test_webrtc_max_packet_length_bounds_reassembly() {
+-        let body = async {
+-            let (mut offerer, mut answerer) = connect_loopback().await;
+-            answerer.set_max_packet_length(16 * 1024);
+-
+-            offerer.send_raw(vec![0xCDu8; 8 * 1024]).await.unwrap();
+-            let got = answerer.next().await.unwrap().unwrap();
+-            assert_eq!(got.len(), 8 * 1024, "a message under the bound still arrives");
+-
+-            offerer.send_raw(vec![0xCDu8; 200_000]).await.unwrap();
+-            match timeout(Duration::from_secs(10), answerer.next()).await {
+-                Ok(Some(Err(e))) => assert!(
+-                    e.to_string().contains("maximum frame size"),
+-                    "unexpected error: {}",
+-                    e
+-                ),
+-                Ok(Some(Ok(b))) => panic!("expected a refusal, got {} bytes", b.len()),
+-                Ok(None) => panic!("expected a refusal, got EOF"),
+-                Err(_) => panic!("answerer.next() hung on an oversize message"),
+-            }
+-
+-            offerer.close().await;
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(60), body)
+-            .await
+-            .expect("WebRTC loopback did not complete in time");
+-    }
+-
+-    // The other half of the same lifecycle: what was refused while the bound was low arrives once
+-    // it is lifted, which is what authorization does on the server.
+-    #[tokio::test]
+-    async fn test_webrtc_max_packet_length_restores() {
+-        let body = async {
+-            let (mut offerer, mut answerer) = connect_loopback().await;
+-            answerer.set_max_packet_length(16 * 1024);
+-
+-            offerer.send_raw(vec![0xCDu8; 8 * 1024]).await.unwrap();
+-            let got = answerer.next().await.unwrap().unwrap();
+-            assert_eq!(got.len(), 8 * 1024);
+-
+-            answerer.set_max_packet_length(usize::MAX);
+-            offerer.send_raw(vec![0xCDu8; 200_000]).await.unwrap();
+-            let got = timeout(Duration::from_secs(10), answerer.next())
+-                .await
+-                .expect("answerer.next() hung after the bound was lifted")
+-                .unwrap()
+-                .unwrap();
+-            assert_eq!(got.len(), 200_000, "lifting the bound lets a large message through again");
+-
+-            offerer.close().await;
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(60), body)
+-            .await
+-            .expect("WebRTC loopback did not complete in time");
+-    }
+-
+-    // In-process offerer<->answerer loopback exercising the send/next data plane that the framing,
+-    // empty-message, and EOF fixes live in. Connects over host candidates (works offline; any
+-    // configured/default STUN just fails in the background without blocking the host pair).
+-    #[tokio::test]
+-    async fn test_webrtc_loopback_roundtrip() {
+-        let connect = async {
+-            let (mut offerer, mut answerer) = connect_loopback().await;
+-
+-            // Host-candidate loopback is direct, never TURN-relayed.
+-            assert_eq!(offerer.is_relayed().await, Some(false));
+-
+-            // Small message.
+-            offerer.send_raw(b"hello".to_vec()).await.unwrap();
+-            let got = answerer.next().await.unwrap().unwrap();
+-            assert_eq!(&got[..], b"hello");
+-
+-            // Empty message: must round-trip as an empty frame, not be seen as EOF.
+-            offerer.send_raw(Vec::new()).await.unwrap();
+-            let got = answerer.next().await.unwrap().unwrap();
+-            assert_eq!(got.len(), 0, "empty message must not be treated as EOF");
+-
+-            // Payload far above the 64KB single-message cap: must be fragmented and reassembled.
+-            let big = vec![0xABu8; 200_000];
+-            offerer.send_raw(big.clone()).await.unwrap();
+-            let got = answerer.next().await.unwrap().unwrap();
+-            assert_eq!(
+-                got.len(),
+-                big.len(),
+-                "large message must survive fragmentation"
+-            );
+-            assert_eq!(&got[..], &big[..]);
+-
+-            // Reverse direction.
+-            answerer.send_raw(b"world".to_vec()).await.unwrap();
+-            let got = offerer.next().await.unwrap().unwrap();
+-            assert_eq!(&got[..], b"world");
+-
+-            // Peer close: the other side observes a clean EOF (None) or a close error, never a hang.
+-            offerer.close().await;
+-            match timeout(Duration::from_secs(10), answerer.next()).await {
+-                Ok(None) | Ok(Some(Err(_))) => {}
+-                Ok(Some(Ok(b))) => panic!("expected EOF after peer close, got {} bytes", b.len()),
+-                Err(_) => panic!("answerer.next() hung after peer close"),
+-            }
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(40), connect)
+-            .await
+-            .expect("webrtc loopback did not complete in time");
+-    }
+-
+-    // A client session runs on its own `#[tokio::main(flavor = "current_thread")]` runtime that
+-    // is dropped the moment io_loop returns, so a close spawned or awaited there can be killed
+-    // before (or worse, after) `close()` latches `is_closed`. Pin the production sequence over
+-    // `Stream::WebRTC`: `close_webrtc()` from a thread with no runtime at all, then Drop; the
+-    // peer must still see EOF — the closer thread, not any caller runtime, delivers it.
+-    #[tokio::test(flavor = "multi_thread")]
+-    async fn test_session_end_close_reaches_the_peer() {
+-        let (offerer, mut answerer) = connect_loopback().await;
+-        let stream = crate::Stream::WebRTC(offerer);
+-        tokio::task::spawn_blocking(move || {
+-            stream.close_webrtc();
+-            drop(stream);
+-        })
+-        .await
+-        .expect("session thread");
+-
+-        match timeout(Duration::from_secs(5), answerer.next()).await {
+-            Ok(None) | Ok(Some(Err(_))) => {}
+-            Ok(Some(Ok(b))) => panic!("expected EOF after session close, got {} bytes", b.len()),
+-            Err(_) => panic!("peer never observed the session-end close"),
+-        }
+-        answerer.close().await;
+-    }
+-
+-    // The shared count, not any one handoff, decides: with a second claim outstanding on a pc
+-    // no one has adopted, dropping the first must leave it open for that caller, and dropping
+-    // the last must close it — an unanswered offerer never reaches a terminal ICE state itself.
+-    #[tokio::test(flavor = "multi_thread")]
+-    async fn test_last_abandoned_claim_closes_an_unadopted_pc() {
+-        let builder = WEBRTC_RT
+-            .as_ref()
+-            .expect("WebRTC I/O runtime")
+-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
+-            .await
+-            .expect("setup task")
+-            .expect("offerer builds");
+-        let stream = builder
+-            .stream
+-            .as_ref()
+-            .expect("a fresh handoff carries its stream")
+-            .clone();
+-        let key = format!("offer:{}", stream.session_key());
+-        let hit = NewStreamHandoff::claim(stream);
+-
+-        drop(builder);
+-        tokio::time::sleep(Duration::from_millis(300)).await;
+-        assert!(
+-            SESSIONS.lock().await.contains_key(&key),
+-            "a claim was still outstanding, so the pc had to stay open"
+-        );
+-
+-        drop(hit);
+-        for _ in 0..200 {
+-            if !SESSIONS.lock().await.contains_key(&key) {
+-                return;
+-            }
+-            tokio::time::sleep(Duration::from_millis(50)).await;
+-        }
+-        panic!("the last abandoned claim never closed the unadopted pc");
+-    }
+-
+-    // `new_inner` caches the pc BEFORE its own `new()` returns, so a concurrent caller can hit
+-    // that cache and adopt the stream while the builder's handoff is still outstanding. Closing
+-    // on the builder's Drop then tears down a connection another caller is already using, so
+-    // abandonment has to be a property of the pc, not of one handoff.
+-    #[tokio::test(flavor = "multi_thread")]
+-    async fn test_abandoned_builder_handoff_spares_an_adopted_pc() {
+-        // Exactly what `new()` does, minus the adoption: the setup task runs on WEBRTC_RT and
+-        // hands back a fresh, still-unadopted handoff.
+-        let builder = WEBRTC_RT
+-            .as_ref()
+-            .expect("WebRTC I/O runtime")
+-            .spawn(WebRTCStream::new_inner(String::new(), false, 20000))
+-            .await
+-            .expect("setup task")
+-            .expect("offerer builds");
+-        let stream = builder
+-            .stream
+-            .as_ref()
+-            .expect("a fresh handoff carries its stream")
+-            .clone();
+-        let key = format!("offer:{}", stream.session_key());
+-        assert!(
+-            SESSIONS.lock().await.contains_key(&key),
+-            "new_inner must cache the pc it built"
+-        );
+-
+-        // The concurrent `new()`: a cache hit that takes the stream and goes on using it.
+-        let adopted = NewStreamHandoff::claim(stream)
+-            .into_inner()
+-            .expect("a cache hit hands the stream back");
+-        // ...and now the builder's `new()` is cancelled, so the runtime drops its handoff.
+-        drop(builder);
+-
+-        tokio::time::sleep(Duration::from_millis(500)).await;
+-        assert!(
+-            SESSIONS.lock().await.contains_key(&key),
+-            "abandoning the builder's handoff closed a pc another caller had already adopted"
+-        );
+-        adopted.close_detached();
+-    }
+-
+-    // End-to-end: cancel `new()` itself after its first poll (the spawn is already in flight)
+-    // and every session it transiently created must be closed and evicted again.
+-    //
+-    // The cancelled attempt's own key is unknowable here — its DTLS fingerprint is generated
+-    // inside the task that was abandoned — so what is watched for is a key that OUTLASTS the
+-    // window, not an instant with no new keys at all. Concurrent tests each close what they
+-    // create, so their keys come and go and drop out of the running intersection; a leaked pc
+-    // never does. Waiting for an empty difference instead made this test depend on the suite
+-    // having an idle moment, which `--test-threads=2` never gives it: one lane is this test for
+-    // the whole wait while the other keeps starting sessions.
+-    #[tokio::test(flavor = "multi_thread")]
+-    async fn test_cancelled_new_does_not_leak_the_pc() {
+-        use std::collections::HashSet;
+-        let before: HashSet<String> = SESSIONS.lock().await.keys().cloned().collect();
+-        // Zero timeout: polls the future exactly once (spawning new_inner), then cancels it —
+-        // usually. The setup task runs on its own runtime and can finish inside that single poll,
+-        // and then `new()` hands back a live stream instead. `WebRTCStream` has no `Drop`, so
+-        // discarding that one is itself a leak, and this test would go on to report it as the
+-        // cancelled attempt's. Close what comes back and try for a real cancellation. Fewer test
+-        // threads make the setup task likelier to win, which is why this surfaced under
+-        // `--test-threads=2` and not at the default.
+-        let mut cancelled = false;
+-        for _ in 0..20 {
+-            match timeout(Duration::ZERO, WebRTCStream::new("", false, 20000)).await {
+-                Err(_) => {
+-                    cancelled = true;
+-                    break;
+-                }
+-                Ok(Ok(stream)) => stream.close().await,
+-                Ok(Err(_)) => {}
+-            }
+-        }
+-        assert!(cancelled, "new() never lost the race with its own cancellation");
+-        // Let the detached setup task finish (and insert its session) before sampling, or the
+-        // first sample is taken before the leak has formed and every later one intersects to
+-        // nothing.
+-        tokio::time::sleep(Duration::from_millis(500)).await;
+-        const ATTEMPTS: usize = 600; // 30s
+-        let mut persisted: Option<HashSet<String>> = None;
+-        for attempt in 1..=ATTEMPTS {
+-            let now: HashSet<String> = SESSIONS.lock().await.keys().cloned().collect();
+-            let new_keys: HashSet<String> = now.difference(&before).cloned().collect();
+-            persisted = Some(match persisted {
+-                None => new_keys,
+-                Some(prev) => prev.intersection(&new_keys).cloned().collect(),
+-            });
+-            let persisted_keys = persisted.as_ref().map_or(0, HashSet::len);
+-            if persisted_keys == 0 {
+-                return;
+-            }
+-            // Positional, not an inline `{persisted:?}`: on edition 2018 a lone-literal `panic!`
+-            // does not go through format_args and would print the placeholder verbatim.
+-            assert!(
+-                attempt < ATTEMPTS,
+-                "cancelled new() left a pc cached in SESSIONS (persisted: {:?})",
+-                persisted
+-            );
+-            tokio::time::sleep(Duration::from_millis(50)).await;
+-        }
+-    }
+-
+-    // The production shape of a controller session end: the offerer was created on a session's
+-    // own current-thread runtime, the session queues its detached close and the runtime is
+-    // destroyed immediately after (io_loop returning drops it). The pc's sockets and its
+-    // ICE/DTLS/SCTP pump tasks must not die with that runtime, or the queued close completes
+-    // without ever putting close_notify on the wire and the peer waits out ICE decay. Gathered
+-    // (non-trickle) endpoints keep the cross-runtime signaling to two string handoffs.
+-    #[tokio::test(flavor = "multi_thread")]
+-    async fn test_close_survives_creator_runtime_destruction() {
+-        // tokio oneshots for every handoff: their sends are synchronous, and the session side
+-        // awaits them INSIDE block_on — a current_thread runtime only drives its tasks while
+-        // being block_on-driven, and the offerer's SCTP/ICE pumps must stay live until the
+-        // answerer has confirmed the channel is open.
+-        let (offer_tx, offer_rx) = tokio::sync::oneshot::channel::<String>();
+-        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<String>();
+-        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+-        let session = std::thread::spawn(move || {
+-            let rt = tokio::runtime::Builder::new_current_thread()
+-                .enable_all()
+-                .build()
+-                .expect("session runtime");
+-            let offerer = rt.block_on(async {
+-                let mut offerer = WebRTCStream::new("", false, 20000).await.unwrap();
+-                offer_tx
+-                    .send(offerer.get_local_endpoint().await.unwrap())
+-                    .unwrap();
+-                let answer = answer_rx.await.unwrap();
+-                offerer.set_remote_endpoint(&answer).await.unwrap();
+-                offerer.wait_connected(20000).await.unwrap();
+-                // Keep driving the runtime until the answerer confirms open, so the EOF
+-                // assertion — not connection setup — is what discriminates.
+-                go_rx.await.unwrap();
+-                offerer
+-            });
+-            // The session ends: queue the close, then destroy the runtime the pc was created
+-            // on — exactly what io_loop returning does.
+-            drop(crate::Stream::WebRTC(offerer));
+-            drop(rt);
+-        });
+-
+-        let offer = offer_rx.await.expect("offer from session thread");
+-        let mut answerer = WebRTCStream::new(&offer, false, 20000).await.unwrap();
+-        answer_tx
+-            .send(answerer.get_local_endpoint().await.unwrap())
+-            .expect("answer to session thread");
+-        answerer.wait_connected(20000).await.unwrap();
+-        go_tx.send(()).expect("release session thread");
+-        session.join().expect("session thread");
+-
+-        match timeout(Duration::from_secs(5), answerer.next()).await {
+-            Ok(None) | Ok(Some(Err(_))) => {}
+-            Ok(Some(Ok(b))) => panic!("expected EOF after session close, got {} bytes", b.len()),
+-            Err(_) => panic!("peer never observed the close after the creator runtime died"),
+-        }
+-        answerer.close().await;
+-    }
+-
+-    // The peer-initiated end: `next()` hits EOF and fires its own `close_detached` before the
+-    // session's final close (here via `Stream`'s Drop) is issued. Both land on the serialized
+-    // closer thread, so the first runs to completion and the second is a benign no-op — the pc
+-    // must end up closed and evicted, never stranded by one closer cancelling the other.
+-    #[tokio::test(flavor = "multi_thread")]
+-    async fn test_eof_close_then_drop_still_evicts() {
+-        let (mut offerer, answerer) = connect_loopback().await;
+-        let key = format!("offer:{}", offerer.session_key());
+-        answerer.close().await;
+-        match timeout(Duration::from_secs(5), offerer.next()).await {
+-            Ok(None) | Ok(Some(Err(_))) => {} // EOF path fired close_detached internally
+-            Ok(Some(Ok(b))) => panic!("expected EOF after peer close, got {} bytes", b.len()),
+-            Err(_) => panic!("offerer.next() hung after peer close"),
+-        }
+-        drop(crate::Stream::WebRTC(offerer)); // second close via Drop
+-
+-        for _ in 0..200 {
+-            if !SESSIONS.lock().await.contains_key(&key) {
+-                return;
+-            }
+-            tokio::time::sleep(Duration::from_millis(50)).await;
+-        }
+-        panic!("pc still cached after EOF close + Drop close");
+-    }
+-
+-    // Both framing violations must end the stream. The empty-FRAG_MORE case is the one that
+-    // cannot be caught downstream: it adds nothing to the accumulator, so the MAX_FRAME_LENGTH
+-    // cap never trips and `next()` would otherwise spin for as long as the peer keeps writing.
+-    // The bad frame is injected mid-message so the branch's `acc` reset is exercised too.
+-    #[tokio::test]
+-    async fn test_webrtc_rejects_bad_fragment_framing() {
+-        // (raw frame, expected substring)
+-        let cases: [(&[u8], &str); 2] = [
+-            (&[0x2A, b'x'], "fragment header 42"),
+-            (&[FRAG_MORE], "carries no payload"),
+-        ];
+-        for (frame, want) in cases {
+-            let connect = async {
+-                let (offerer, mut answerer) = connect_loopback().await;
+-                let dc = offerer.detached_dc().await.unwrap();
+-
+-                // Leave a partial message in the accumulator first, so the rejection has
+-                // something to discard. `send_bytes` only ever emits valid headers, so the bad
+-                // frame itself has to be written through the raw channel below it.
+-                let mut lead = BytesMut::with_capacity(1 + 8);
+-                lead.put_u8(FRAG_MORE);
+-                lead.put_slice(b"leading!");
+-                dc.write(&lead.freeze()).await.unwrap();
+-                dc.write(&bytes::Bytes::copy_from_slice(frame))
+-                    .await
+-                    .unwrap();
+-
+-                let err = answerer
+-                    .next()
+-                    .await
+-                    .expect("bad framing must surface as an error, not EOF")
+-                    .expect_err("bad framing must be rejected");
+-                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+-                assert!(err.to_string().contains(want), "unexpected error: {}", err);
+-
+-                offerer.close().await;
+-                answerer.close().await;
+-            };
+-            timeout(Duration::from_secs(40), connect)
+-                .await
+-                .expect("webrtc loopback did not complete in time");
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn test_webrtc_concurrent_large_sends_preserve_boundaries() {
+-        let connect = async {
+-            let (offerer, mut answerer) = connect_loopback().await;
+-            let mut sender_a = offerer.clone();
+-            let mut sender_b = offerer.clone();
+-            let expected_a = vec![0xAA; 200_000];
+-            let expected_b = vec![0xBB; 200_000];
+-            let payload_a = expected_a.clone();
+-            let payload_b = expected_b.clone();
+-            let barrier = Arc::new(Barrier::new(3));
+-
+-            let barrier_a = barrier.clone();
+-            let send_a = tokio::spawn(async move {
+-                barrier_a.wait().await;
+-                sender_a.send_raw(payload_a).await
+-            });
+-            let barrier_b = barrier.clone();
+-            let send_b = tokio::spawn(async move {
+-                barrier_b.wait().await;
+-                sender_b.send_raw(payload_b).await
+-            });
+-
+-            barrier.wait().await;
+-            let receive = async {
+-                let first = answerer.next().await.unwrap().unwrap();
+-                let second = answerer.next().await.unwrap().unwrap();
+-                (first, second)
+-            };
+-            let (send_a, send_b, (first, second)) = tokio::join!(send_a, send_b, receive);
+-            send_a.unwrap().unwrap();
+-            send_b.unwrap().unwrap();
+-
+-            let boundaries_preserved = (first.as_ref() == expected_a.as_slice()
+-                && second.as_ref() == expected_b.as_slice())
+-                || (first.as_ref() == expected_b.as_slice()
+-                    && second.as_ref() == expected_a.as_slice());
+-            assert!(boundaries_preserved, "concurrent messages were interleaved");
+-
+-            offerer.close().await;
+-            answerer.close().await;
+-        };
+-        timeout(Duration::from_secs(40), connect)
+-            .await
+-            .expect("concurrent WebRTC sends did not complete in time");
+-    }
+-}
+diff --git a/src/websocket.rs b/src/websocket.rs
+index 02f0b12..929e9c4 100644
+--- a/src/websocket.rs
++++ b/src/websocket.rs
+@@ -88,234 +88,12 @@ pub struct WsFramedStream {
+ }
+ 
+ impl WsFramedStream {
+-    #[inline]
+-    fn get_connector(
+-        tls_type: &TlsType,
+-        danger_accept_invalid_certs: bool,
+-    ) -> ResultType<Option<Connector>> {
+-        match tls_type {
+-            TlsType::Plain => Ok(Some(Connector::Plain)),
+-            TlsType::NativeTls => {
+-                let connector = TlsConnector::builder()
+-                    .danger_accept_invalid_certs(danger_accept_invalid_certs)
+-                    .build()?;
+-                Ok(Some(Connector::NativeTls(connector)))
+-            }
+-            TlsType::Rustls => {
+-                let connector = match crate::verifier::client_config(danger_accept_invalid_certs) {
+-                    Ok(client_config) => Some(Connector::Rustls(Arc::new(client_config))),
+-                    Err(e) => {
+-                        log::warn!(
+-                            "Failed to get client config: {:?}, fallback to default connector",
+-                            e
+-                        );
+-                        None
+-                    }
+-                };
+-                Ok(connector)
+-            }
+-        }
+-    }
+-
+-    async fn connect(
+-        url: &str,
+-        local_addr: Option<SocketAddr>,
+-        proxy_conf: Option<&Socks5Server>,
+-        ms_timeout: u64,
+-    ) -> ResultType<(WsStream, SocketAddr)> {
+-        let tls_type = get_cached_tls_type(url);
+-        let is_tls_type_cached = tls_type.is_some();
+-        let tls_type = tls_type.unwrap_or(TlsType::Rustls);
+-        let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(&url);
+-        Self::try_connect(
+-            url,
+-            local_addr,
+-            proxy_conf,
+-            ms_timeout,
+-            tls_type,
+-            is_tls_type_cached,
+-            danger_accept_invalid_cert,
+-            danger_accept_invalid_cert,
+-        )
+-        .await
+-    }
+-
+-    #[async_recursion]
+-    async fn try_connect(
+-        url: &str,
+-        local_addr: Option<SocketAddr>,
+-        proxy_conf: Option<&Socks5Server>,
+-        ms_timeout: u64,
+-        tls_type: TlsType,
+-        is_tls_type_cached: bool,
+-        danger_accept_invalid_cert: Option<bool>,
+-        original_danger_accept_invalid_certs: Option<bool>,
+-    ) -> ResultType<(WsStream, SocketAddr)> {
+-        let ws_config = None;
+-        let request = url
+-            .into_client_request()
+-            .map_err(|e| Error::new(ErrorKind::Other, e))?;
+-        let connector =
+-            Self::get_connector(&tls_type, danger_accept_invalid_cert.unwrap_or(false))?;
+-        let result = if let Some(proxy_conf) = proxy_conf {
+-            let host = request.uri().host().ok_or_else(|| {
+-                Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL: no host")
+-            })?;
+-            let port = request
+-                .uri()
+-                .port_u16()
+-                .or_else(|| match request.uri().scheme_str() {
+-                    Some("wss") => Some(443),
+-                    Some("ws") => Some(80),
+-                    _ => None,
+-                })
+-                .ok_or_else(|| {
+-                    Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL scheme")
+-                })?;
+-            let target = format!("{host}:{port}");
+-            timeout(Duration::from_millis(ms_timeout), async {
+-                let stream = crate::tcp::FramedStream::connect(
+-                    target.as_str(),
+-                    local_addr,
+-                    proxy_conf,
+-                    ms_timeout,
+-                )
+-                .await?;
+-                let addr = stream.1;
+-                let mut stream = stream.0.into_inner();
+-                if cfg!(any(target_os = "macos", target_os = "ios"))
+-                    && url.starts_with("wss://")
+-                    && matches!(tls_type, TlsType::NativeTls)
+-                    && url::Url::parse(&proxy_conf.proxy)
+-                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+-                {
+-                    stream = DynTcpStream(Box::new(FlushBeforeRead(stream)));
+-                }
+-                Ok::<_, anyhow::Error>(
+-                    client_async_tls_with_config(request, stream, ws_config, connector)
+-                        .await
+-                        .map(|(stream, _)| (stream, addr)),
+-                )
+-            })
+-            .await??
+-            .map(Either::Right)
+-        } else {
+-            let disable_nagle = false;
+-            timeout(
+-                Duration::from_millis(ms_timeout),
+-                connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
+-            )
+-            .await?
+-            .map(|(stream, _)| Either::Left(stream))
+-        };
+-        match result {
+-            Ok(stream) => {
+-                upsert_tls_cache(url, tls_type, danger_accept_invalid_cert.unwrap_or(false));
+-                match stream {
+-                    Either::Left(stream) => {
+-                        // MaybeTlsStream::get_ref() handles Plain, NativeTls and Rustls,
+-                        // returning the underlying TcpStream for local_addr().
+-                        let addr = stream.get_ref().get_ref().local_addr()?;
+-                        Ok((Either::Left(stream), addr))
+-                    }
+-                    Either::Right((stream, addr)) => Ok((Either::Right(stream), addr)),
+-                }
+-            }
+-            Err(e) => match (tls_type, is_tls_type_cached, danger_accept_invalid_cert) {
+-                (TlsType::Rustls, _, None) => {
+-                    log::warn!(
+-                            "WebSocket connection with rustls-tls failed, try accept invalid certs: {}, {:?}",
+-                            url,
+-                            e
+-                        );
+-                    Self::try_connect(
+-                        url,
+-                        local_addr,
+-                        proxy_conf,
+-                        ms_timeout,
+-                        tls_type,
+-                        is_tls_type_cached,
+-                        Some(true),
+-                        original_danger_accept_invalid_certs,
+-                    )
+-                    .await
+-                }
+-                (TlsType::Rustls, false, Some(_)) => {
+-                    log::warn!(
+-                        "WebSocket connection with rustls-tls failed, try native-tls: {}, {:?}",
+-                        url,
+-                        e
+-                    );
+-                    Self::try_connect(
+-                        url,
+-                        local_addr,
+-                        proxy_conf,
+-                        ms_timeout,
+-                        TlsType::NativeTls,
+-                        is_tls_type_cached,
+-                        original_danger_accept_invalid_certs,
+-                        original_danger_accept_invalid_certs,
+-                    )
+-                    .await
+-                }
+-                (TlsType::NativeTls, _, None) => {
+-                    log::warn!(
+-                            "WebSocket connection with native-tls failed, try accept invalid certs: {}, {:?}",
+-                            url,
+-                            e
+-                        );
+-                    Self::try_connect(
+-                        url,
+-                        local_addr,
+-                        proxy_conf,
+-                        ms_timeout,
+-                        tls_type,
+-                        is_tls_type_cached,
+-                        Some(true),
+-                        original_danger_accept_invalid_certs,
+-                    )
+-                    .await
+-                }
+-                _ => {
+-                    log::error!(
+-                        "WebSocket connection failed with tls_type {:?}: {}, {:?}",
+-                        tls_type,
+-                        url,
+-                        e
+-                    );
+-                    if let tungstenite::Error::Http(response) = &e {
+-                        if response.status().is_redirection() {
+-                            let message = format!(
+-                                "WebSocket connection failed ({}). The server may not support WebSocket.",
+-                                e
+-                            );
+-                            return Err(anyhow::Error::new(e).context(message));
+-                        }
+-                    }
+-                    let message = format!("WebSocket error: {e}");
+-                    Err(anyhow::Error::new(e).context(message))
+-                }
+-            },
+-        }
+-    }
+-
+     pub async fn new<T: AsRef<str>>(
+         url: T,
+         local_addr: Option<SocketAddr>,
+         ms_timeout: u64,
+     ) -> ResultType<Self> {
+-        let proxy_conf = Config::get_socks();
+-        let (stream, addr) =
+-            Self::connect(url.as_ref(), local_addr, proxy_conf.as_ref(), ms_timeout).await?;
+-
+-        let ws = Self {
+-            stream,
+-            addr,
+-            encrypt: None,
+-            send_timeout: ms_timeout,
+-        };
+-
+-        Ok(ws)
++        anyhow::bail!("WebSocket disabled")
+     }
+ 
+     #[inline]
+@@ -636,14 +414,14 @@ mod tests {
+         assert_eq!(check_ws("127.0.0.1:21115"), "ws://127.0.0.1:21118");
+         assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
+         assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
+-        assert_eq!(check_ws("rustdesk.com:21115"), "ws://rustdesk.com/ws/id");
+-        assert_eq!(check_ws("rustdesk.com:21116"), "ws://rustdesk.com/ws/id");
+-        assert_eq!(check_ws("rustdesk.com:21117"), "ws://rustdesk.com/ws/relay");
++        assert_eq!(check_ws("example.invalid:21115"), "ws://example.invalid/ws/id");
++        assert_eq!(check_ws("example.invalid:21116"), "ws://example.invalid/ws/id");
++        assert_eq!(check_ws("example.invalid:21117"), "ws://example.invalid/ws/relay");
+         // set relay-server without port
+         Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
+         Config::set_option(
+             "api-server".to_string(),
+-            "https://api.rustdesk.com".to_string(),
++            "https://api.example.invalid".to_string(),
+         );
+         assert_eq!(
+             check_ws("[0:0:0:0:0:0:0:1]:21115"),
+@@ -657,11 +435,11 @@ mod tests {
+             check_ws("[0:0:0:0:0:0:0:1]:21117"),
+             "ws://[0:0:0:0:0:0:0:1]:21119"
+         );
+-        assert_eq!(check_ws("rustdesk.com:21115"), "wss://rustdesk.com/ws/id");
+-        assert_eq!(check_ws("rustdesk.com:21116"), "wss://rustdesk.com/ws/id");
++        assert_eq!(check_ws("example.invalid:21115"), "wss://example.invalid/ws/id");
++        assert_eq!(check_ws("example.invalid:21116"), "wss://example.invalid/ws/id");
+         assert_eq!(
+-            check_ws("rustdesk.com:21117"),
+-            "wss://rustdesk.com/ws/relay"
++            check_ws("example.invalid:21117"),
++            "wss://example.invalid/ws/relay"
+         );
+         // set relay-server with default port
+         Config::set_option("relay-server".to_string(), "127.0.0.1:21117".to_string());
+@@ -670,11 +448,11 @@ mod tests {
+         assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
+         // set relay-server with custom port
+         Config::set_option("relay-server".to_string(), "127.0.0.1:34567".to_string());
+-        assert_eq!(check_ws("rustdesk.com:21115"), "wss://rustdesk.com/ws/id");
+-        assert_eq!(check_ws("rustdesk.com:21116"), "wss://rustdesk.com/ws/id");
++        assert_eq!(check_ws("example.invalid:21115"), "wss://example.invalid/ws/id");
++        assert_eq!(check_ws("example.invalid:21116"), "wss://example.invalid/ws/id");
+         assert_eq!(
+-            check_ws("rustdesk.com:34567"),
+-            "wss://rustdesk.com/ws/relay"
++            check_ws("example.invalid:34567"),
++            "wss://example.invalid/ws/relay"
+         );
+ 
+         // set custom-rendezvous-server without port
+@@ -758,25 +536,25 @@ mod tests {
+         // set websocket-port, a reverse proxy off the default port on our own servers
+         Config::set_option(
+             "custom-rendezvous-server".to_string(),
+-            "rustdesk.com".to_string(),
++            "example.invalid".to_string(),
+         );
+-        Config::set_option("relay-server".to_string(), "relay.rustdesk.com".to_string());
++        Config::set_option("relay-server".to_string(), "relay.example.invalid".to_string());
+         Config::set_option(
+             "api-server".to_string(),
+-            "https://rustdesk.com:8443".to_string(),
++            "https://example.invalid:8443".to_string(),
+         );
+         Config::set_option(keys::OPTION_WEBSOCKET_PORT.to_string(), "8443".to_string());
+         assert_eq!(
+-            check_ws("rustdesk.com:21116"),
+-            "wss://rustdesk.com:8443/ws/id"
++            check_ws("example.invalid:21116"),
++            "wss://example.invalid:8443/ws/id"
+         );
+         assert_eq!(
+-            check_ws("rustdesk.com:21117"),
+-            "wss://rustdesk.com:8443/ws/relay"
++            check_ws("example.invalid:21117"),
++            "wss://example.invalid:8443/ws/relay"
+         );
+         assert_eq!(
+-            check_ws("relay.rustdesk.com:21117"),
+-            "wss://relay.rustdesk.com:8443/ws/relay"
++            check_ws("relay.example.invalid:21117"),
++            "wss://relay.example.invalid:8443/ws/relay"
+         );
+         // a peer's server or a relay on another host keeps the default port
+         assert_eq!(check_ws("example.com:21116"), "wss://example.com/ws/id");

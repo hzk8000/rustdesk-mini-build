@@ -1,0 +1,1330 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 68f0acf..db5f2a5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7131,6 +7131,7 @@ dependencies = [
+  "remote_printer",
+  "repng",
+  "reqwest",
++ "ring",
+  "ringbuf",
+  "rubato",
+  "rust-pulsectl",
+@@ -7146,6 +7147,7 @@ dependencies = [
+  "shutdown_hooks",
+  "softbuffer",
+  "stunclient",
++ "subtle",
+  "sys-locale",
+  "system_shutdown",
+  "tao",
+@@ -7154,6 +7156,7 @@ dependencies = [
+  "termios 0.3.3",
+  "tiny-skia",
+  "tokio",
++ "toml 0.8.2",
+  "totp-rs",
+  "tray-icon",
+  "ttf-parser",
+diff --git a/Cargo.toml b/Cargo.toml
+index b517ee8..fc7adb2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -55,7 +55,10 @@ scrap = { path = "libs/scrap", features = ["wayland"] }
+ hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
+ base = { path = "libs/base" }
+ serde_derive = "1.0"
+-serde = "1.0"
++serde = { version = "1.0", features = ["derive"] }
++ring = "0.17.14"
++subtle = "2.6"
++toml = "=0.8.2"
+ serde_json = "1.0"
+ serde_repr = "0.1"
+ cfg-if = "1.0"
+diff --git a/src/client.rs b/src/client.rs
+index 190cd19..b4b33bb 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1284,11 +1284,8 @@ impl PasswordSource {
+ 
+     //  Whether the password equals to the connected password
+     fn equal(password: &str, connected_password: &[u8], hash: &Hash) -> bool {
+-        let mut hasher = Sha256::new();
+-        hasher.update(password);
+-        hasher.update(&hash.salt);
+-        let res = hasher.finalize();
+-        connected_password[..] == res[..]
++        crate::mini_config::derive_key(password, &hash.salt)
++            .is_ok_and(|key| key.as_slice() == connected_password)
+     }
+ }
+ 
+@@ -3128,135 +3125,20 @@ pub async fn handle_hash(
+     peer: &mut Stream,
+ ) -> bool {
+     lc.write().unwrap().hash = hash.clone();
+-    // Take care of password application order
+-
+-    // switch_uuid
+-    #[cfg(feature = "flutter")]
+-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-    {
+-        let uuid = lc.write().unwrap().switch_uuid.take();
+-        if let Some(uuid) = uuid {
+-            if let Ok(uuid) = uuid::Uuid::from_str(&uuid) {
+-                let id = lc.read().unwrap().id.clone();
+-                if !request_local_switch_sides_uuid(
+-                    &id,
+-                    &uuid,
+-                    crate::ipc::SwitchSidesUuidAction::Consume,
+-                )
+-                .await
+-                {
+-                    log::warn!("Ignored untrusted switch_uuid");
+-                } else {
+-                    lc.write().unwrap().allow_switch_back_once();
+-                    send_switch_login_request(lc.clone(), peer, uuid).await;
+-                    lc.write().unwrap().password_source = Default::default();
+-                    return true;
+-                }
+-            }
+-        }
+-        // Incoming-only may connect out solely for a verified switch-back;
+-        // never fall through to password login, including on repeated hashes.
+-        if config::is_incoming_only() {
+-            interface.msgbox("error", "Connection Error", "Incoming only mode", "");
+-            let mut misc = Misc::new();
+-            misc.set_close_reason(
+-                "Connection not allowed in incoming-only mode".to_owned(),
+-            );
+-            let mut msg = Message::new();
+-            msg.set_misc(misc);
+-            allow_err!(peer.send(&msg).await);
+-            return false;
+-        }
+-    }
+-    // last password
+     let mut password = lc.read().unwrap().password.clone();
+-    // preset password
+-    if password.is_empty() {
+-        if !password_preset.is_empty() {
+-            let mut hasher = Sha256::new();
+-            hasher.update(password_preset);
+-            hasher.update(&hash.salt);
+-            let res = hasher.finalize();
+-            password = res[..].into();
+-            lc.write().unwrap().password_source = Default::default();
+-        }
+-    }
+-    // shared password
+-    // Currently it's used only when click shared ab peer card
+-    let shared_password = lc.write().unwrap().shared_password.take();
+-    if let Some(shared_password) = shared_password {
+-        if !shared_password.is_empty() {
+-            let mut hasher = Sha256::new();
+-            hasher.update(shared_password.clone());
+-            hasher.update(&hash.salt);
+-            let res = hasher.finalize();
+-            password = res[..].into();
+-            lc.write().unwrap().password_source = PasswordSource::SharedAb(shared_password);
+-        }
+-    }
+-    // peer config password
+-    if password.is_empty() {
+-        password = lc.read().unwrap().config.password.clone();
+-        if !password.is_empty() {
+-            lc.write().unwrap().password_source = Default::default();
+-        }
+-    }
+-    // personal ab password
+-    if password.is_empty() {
+-        try_get_password_from_personal_ab(lc.clone(), &mut password);
++    if !password_preset.is_empty() {
++        let Ok(key) = crate::mini_config::derive_key(password_preset, &hash.salt) else {
++            interface.on_error("Invalid direct password parameters");
++            return false;
++        };
++        password = key.to_vec();
+     }
+-
+     if password.is_empty() {
+-        let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
+-        if !p.is_empty() {
+-            let mut hasher = Sha256::new();
+-            hasher.update(p.clone());
+-            hasher.update(&hash.salt);
+-            let res = hasher.finalize();
+-            password = res[..].into();
+-            lc.write().unwrap().password_source = PasswordSource::SharedAb(p); // reuse SharedAb here
+-        }
+-    }
+-
+-    lc.write().unwrap().password = password.clone();
+-
+-    let request_approval = lc.read().unwrap().skips_saved_password();
+-
+-    let is_terminal_admin = lc.read().unwrap().is_terminal_admin;
+-    let is_terminal = lc.read().unwrap().conn_type.eq(&ConnType::TERMINAL);
+-    if is_terminal && is_terminal_admin {
+-        if request_approval {
+-            interface.msgbox("terminal-admin-login-request-approval", "", "", "");
+-        } else if password.is_empty() {
+-            interface.msgbox("terminal-admin-login-password", "", "", "");
+-        } else {
+-            interface.msgbox("terminal-admin-login", "", "", "");
+-        }
+-        lc.write().unwrap().hash = hash;
++        interface.msgbox("input-password", "Password Required", "", "");
+         return true;
+     }
+-
+-    let password = if password.is_empty() {
+-        // login without password, the remote side can click accept
+-        if !request_approval {
+-            interface.msgbox("input-password", "Password Required", "", "");
+-        }
+-        Vec::new()
+-    } else {
+-        let mut hasher = Sha256::new();
+-        hasher.update(&password);
+-        hasher.update(&hash.challenge);
+-        hasher.finalize()[..].into()
+-    };
+-
+-    if request_approval {
+-        interface.msgbox(
+-            "wait-remote-accept-nook",
+-            "Prompt",
+-            "Please wait for the remote side to accept your session request...",
+-            "",
+-        );
+-    }
++    lc.write().unwrap().password = password.clone();
++    let password = crate::mini_config::challenge_response(&password, &hash.challenge);
+ 
+     if let Err(error) = send_login(
+         lc.clone(),
+@@ -3344,29 +3226,14 @@ pub async fn handle_login_from_ui(
+     trust: &mut crate::trusted_devices::client::Session,
+     peer: &mut Stream,
+ ) -> ResultType<()> {
+-    let mut hash_password = if password.is_empty() {
+-        let mut password2 = lc.read().unwrap().password.clone();
+-        if password2.is_empty() {
+-            password2 = lc.read().unwrap().config.password.clone();
+-            if !password2.is_empty() {
+-                lc.write().unwrap().password_source = Default::default();
+-            }
+-        }
+-        password2
+-    } else {
+-        lc.write().unwrap().password_source = Default::default();
+-        let mut hasher = Sha256::new();
+-        hasher.update(password);
+-        hasher.update(&lc.read().unwrap().hash.salt);
+-        let res = hasher.finalize();
+-        lc.write().unwrap().remember = remember;
+-        res[..].into()
+-    };
++    let salt = lc.read().unwrap().hash.salt.clone();
++    let mut hash_password = crate::mini_config::derive_key(&password, &salt)?.to_vec();
++    lc.write().unwrap().remember = false;
+     lc.write().unwrap().password = hash_password.clone();
+-    let mut hasher2 = Sha256::new();
+-    hasher2.update(&hash_password[..]);
+-    hasher2.update(&lc.read().unwrap().hash.challenge);
+-    hash_password = hasher2.finalize()[..].to_vec();
++    hash_password = crate::mini_config::challenge_response(
++        &hash_password,
++        &lc.read().unwrap().hash.challenge,
++    );
+ 
+     send_login(
+         lc.clone(),
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1..23daf9f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -14,6 +14,7 @@ mod server;
+ #[cfg(not(any(target_os = "ios")))]
+ pub use self::server::*;
+ mod client;
++pub mod mini_config;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
+ mod rendezvous_mediator;
+diff --git a/src/mini_config.rs b/src/mini_config.rs
+new file mode 100644
+index 0000000..bfd6abd
+--- /dev/null
++++ b/src/mini_config.rs
+@@ -0,0 +1,438 @@
++use ring::{
++    pbkdf2,
++    rand::{SecureRandom, SystemRandom},
++};
++use serde::{Deserialize, Serialize};
++use std::{
++    env, fs,
++    io::{self, Write},
++    net::{IpAddr, Ipv4Addr},
++    num::NonZeroU32,
++    path::{Path, PathBuf},
++};
++
++#[derive(Default, Deserialize, Serialize)]
++#[serde(default, deny_unknown_fields)]
++pub struct MiniConfig {
++    pub network: Network,
++    pub auth: Auth,
++    pub tray: Tray,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(default, deny_unknown_fields)]
++pub struct Network {
++    pub listen_addr: IpAddr,
++    pub port: u16,
++    pub allowed_ips: Vec<String>,
++    pub max_connections: usize,
++}
++
++impl Default for Network {
++    fn default() -> Self {
++        Self {
++            listen_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
++            port: 21118,
++            allowed_ips: Vec::new(),
++            max_connections: 1,
++        }
++    }
++}
++
++#[derive(Default, Deserialize, Serialize)]
++#[serde(default, deny_unknown_fields)]
++pub struct Auth {
++    pub permanent_password_hash: String,
++    #[serde(deserialize_with = "disabled")]
++    pub allow_one_time_password: bool,
++    #[serde(deserialize_with = "disabled")]
++    pub allow_click_to_accept: bool,
++}
++
++fn disabled<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
++    bool::deserialize(input).map(|_| false)
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(default, deny_unknown_fields)]
++pub struct Tray {
++    pub enabled: bool,
++    pub allow_disconnect: bool,
++}
++
++impl Default for Tray {
++    fn default() -> Self {
++        Self {
++            enabled: true,
++            allow_disconnect: true,
++        }
++    }
++}
++
++fn invalid(message: &'static str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, message)
++}
++
++fn normalize(ip: IpAddr) -> IpAddr {
++    match ip {
++        IpAddr::V6(addr) => addr.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
++        _ => ip,
++    }
++}
++
++fn parse_rule(rule: &str) -> Option<(IpAddr, u8)> {
++    let (addr, prefix) = match rule.trim().split_once('/') {
++        Some((addr, bits)) => (addr, Some(bits.parse::<u8>().ok()?)),
++        None => (rule.trim(), None),
++    };
++    let ip = addr.parse::<IpAddr>().ok()?;
++    let width = if ip.is_ipv4() { 32 } else { 128 };
++    let prefix = prefix.unwrap_or(width);
++    if prefix > width {
++        return None;
++    }
++    let canonical = normalize(ip);
++    let shift = width - prefix;
++    if canonical.is_ipv4() && shift > 32 {
++        return None;
++    }
++    Some((canonical, shift))
++}
++
++pub fn is_peer_allowed(peer: IpAddr, allowed_ips: &[String]) -> bool {
++    let peer = normalize(peer);
++    allowed_ips.is_empty()
++        || allowed_ips
++            .iter()
++            .any(|rule| match (peer, parse_rule(rule)) {
++                (IpAddr::V4(ip), Some((IpAddr::V4(net), shift))) => {
++                    shift == 32 || (u32::from(ip) ^ u32::from(net)) >> shift == 0
++                }
++                (IpAddr::V6(ip), Some((IpAddr::V6(net), shift))) => {
++                    shift == 128 || (u128::from(ip) ^ u128::from(net)) >> shift == 0
++                }
++                _ => false,
++            })
++}
++
++const ITERATIONS: u32 = 600_000;
++
++fn iterations() -> NonZeroU32 {
++    NonZeroU32::new(ITERATIONS).unwrap_or(NonZeroU32::MIN)
++}
++
++fn parse_salt(salt: &str) -> io::Result<[u8; 16]> {
++    let mut bytes = [0; 16];
++    hex::decode_to_slice(salt, &mut bytes).map_err(|_| invalid("Invalid password salt"))?;
++    Ok(bytes)
++}
++
++pub(crate) fn derive_key(password: &str, salt: &str) -> io::Result<[u8; 32]> {
++    if password.trim().is_empty() {
++        return Err(invalid("Empty password"));
++    }
++    let mut key = [0; 32];
++    pbkdf2::derive(
++        pbkdf2::PBKDF2_HMAC_SHA256,
++        iterations(),
++        &parse_salt(salt)?,
++        password.as_bytes(),
++        &mut key,
++    );
++    Ok(key)
++}
++
++pub(crate) fn challenge_response(key: &[u8], challenge: &str) -> Vec<u8> {
++    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
++    digest.update(key);
++    digest.update(challenge.as_bytes());
++    digest.finish().as_ref().to_vec()
++}
++
++pub(crate) fn verify_response(key: &[u8; 32], challenge: &str, response: &[u8]) -> bool {
++    use subtle::ConstantTimeEq;
++    challenge_response(key, challenge)
++        .as_slice()
++        .ct_eq(response)
++        .into()
++}
++
++pub fn hash_password(password: &str) -> io::Result<String> {
++    let mut bytes = [0; 16];
++    SystemRandom::new()
++        .fill(&mut bytes)
++        .map_err(|_| invalid("Random source unavailable"))?;
++    let salt = hex::encode(bytes);
++    let key = hex::encode(derive_key(password, &salt)?);
++    Ok(format!("pbkdf2-sha256${ITERATIONS}${salt}${key}"))
++}
++
++pub(crate) fn credentials(stored: &str) -> io::Result<(&str, [u8; 32])> {
++    let (salt, encoded) = stored
++        .strip_prefix(&format!("pbkdf2-sha256${ITERATIONS}$"))
++        .and_then(|value| value.split_once('$'))
++        .ok_or_else(|| invalid("Invalid password hash"))?;
++    parse_salt(salt)?;
++    let mut key = [0; 32];
++    hex::decode_to_slice(encoded, &mut key).map_err(|_| invalid("Invalid password key"))?;
++    Ok((salt, key))
++}
++
++pub fn verify_password(password: &str, stored: &str) -> bool {
++    let Ok((salt, key)) = credentials(stored) else {
++        return false;
++    };
++    let Ok(salt) = parse_salt(salt) else {
++        return false;
++    };
++    !password.trim().is_empty()
++        && pbkdf2::verify(
++            pbkdf2::PBKDF2_HMAC_SHA256,
++            iterations(),
++            &salt,
++            password.as_bytes(),
++            &key,
++        )
++        .is_ok()
++}
++
++impl MiniConfig {
++    fn validate(&self) -> io::Result<()> {
++        let net = &self.network;
++        if net.port == 0 || net.max_connections == 0 || net.max_connections > usize::MAX >> 3 {
++            return Err(invalid("Invalid port or connection limit"));
++        }
++        if net
++            .allowed_ips
++            .iter()
++            .any(|rule| parse_rule(rule).is_none())
++        {
++            return Err(invalid("Invalid source IP or CIDR"));
++        }
++        credentials(&self.auth.permanent_password_hash)?;
++        Ok(())
++    }
++}
++
++pub fn config_path() -> PathBuf {
++    if let Some(path) = env::var_os("RUSTDESK_MINI_CONFIG") {
++        return path.into();
++    }
++    #[cfg(windows)]
++    let root =
++        PathBuf::from(env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()));
++    #[cfg(not(windows))]
++    let root = PathBuf::from("/etc");
++    root.join("rustdesk-mini").join("config.toml")
++}
++
++fn read(path: &Path) -> io::Result<MiniConfig> {
++    toml::from_str(&fs::read_to_string(path)?).map_err(|_| invalid("Invalid mini configuration"))
++}
++
++pub fn load_config() -> io::Result<MiniConfig> {
++    let cfg = read(&config_path())?;
++    cfg.validate()?;
++    Ok(cfg)
++}
++
++pub fn set_password_in_config(password: &str) -> io::Result<()> {
++    let path = config_path();
++    let mut cfg = match read(&path) {
++        Err(err) if err.kind() == io::ErrorKind::NotFound => MiniConfig::default(),
++        result => result?,
++    };
++    cfg.auth.permanent_password_hash = hash_password(password)?;
++    cfg.validate()?;
++    let data = toml::to_string_pretty(&cfg).map_err(|_| invalid("Cannot encode configuration"))?;
++    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
++    let mut options = fs::OpenOptions::new();
++    options.create_new(true).write(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.mode(0o600);
++    }
++    let mut file = options.open(&tmp)?;
++    let result = (|| {
++        file.write_all(data.as_bytes())?;
++        file.sync_all()?;
++        drop(file);
++        fs::rename(&tmp, &path)
++    })();
++    if result.is_err() {
++        let _ = fs::remove_file(tmp);
++    }
++    result
++}
++
++pub fn check_config_and_acl() -> io::Result<MiniConfig> {
++    let path = config_path();
++    let parent = path
++        .parent()
++        .ok_or_else(|| invalid("Missing configuration directory"))?;
++    for item in [parent, path.as_path()] {
++        let meta = fs::symlink_metadata(item)?;
++        if meta.is_symlink() {
++            return Err(invalid("Configuration symlink rejected"));
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            if meta.permissions().mode() & 0o077 != 0 {
++                return Err(invalid("Unsafe configuration permissions"));
++            }
++        }
++    }
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        let shell =
++            PathBuf::from(env::var_os("SystemRoot").ok_or_else(|| invalid("Missing SystemRoot"))?)
++                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
++        let status = std::process::Command::new(shell).creation_flags(0x08000000)
++            .env("MINI_CONFIG_PATH", &path)
++            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
++                $ErrorActionPreference = 'Stop'
++                $trusted = @('S-1-5-18','S-1-5-32-544')
++                foreach ($item in @($env:MINI_CONFIG_PATH, [IO.Path]::GetDirectoryName($env:MINI_CONFIG_PATH))) {
++                    $acl = Get-Acl -LiteralPath $item
++                    $sid = [Security.Principal.SecurityIdentifier]
++                    if ($acl.GetOwner($sid).Value -notin $trusted) { exit 1 }
++                    $full = @()
++                    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
++                        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin $trusted) { exit 1 }
++                        if (($rule.FileSystemRights -band 2032127) -eq 2032127 -and !($rule.PropagationFlags -band 2)) {
++                            $full += $rule.IdentityReference.Value
++                        }
++                    }
++                    foreach ($id in $trusted) { if ($id -notin $full) { exit 1 } }
++                }
++            "#]).status()?;
++        if !status.success() {
++            return Err(invalid("Unsafe configuration ACL"));
++        }
++    }
++    load_config()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn defaults_and_read_only_auth() {
++        let cfg: MiniConfig = toml::from_str("").unwrap();
++        assert_eq!(
++            cfg.network.listen_addr,
++            "127.0.0.1".parse::<IpAddr>().unwrap()
++        );
++        assert_eq!((cfg.network.port, cfg.network.max_connections), (21118, 1));
++        assert!(cfg.tray.enabled && cfg.tray.allow_disconnect);
++        assert!(cfg.validate().is_err());
++        let cfg: MiniConfig = toml::from_str(
++            r#"
++            [network]
++            listen_addr = "::1"
++            port = 5555
++            max_connections = 2
++            allowed_ips = ["::1"]
++            [auth]
++            allow_one_time_password = true
++            allow_click_to_accept = true
++            [tray]
++            enabled = false
++        "#,
++        )
++        .unwrap();
++        assert_eq!((cfg.network.port, cfg.network.max_connections), (5555, 2));
++        assert!(!cfg.auth.allow_one_time_password && !cfg.auth.allow_click_to_accept);
++        assert!(!cfg.tray.enabled && cfg.tray.allow_disconnect);
++        assert!(toml::from_str::<MiniConfig>("[network]\nallowed_ip = []").is_err());
++    }
++
++    #[test]
++    fn address_families_and_prefixes() {
++        let rules = ["10.0.0.1", "192.168.4.0/23", "2001:db8:1::/48", "::1"].map(String::from);
++        for ip in [
++            "10.0.0.1",
++            "::ffff:10.0.0.1",
++            "192.168.5.255",
++            "2001:db8:1::a",
++            "::1",
++        ] {
++            assert!(is_peer_allowed(ip.parse().unwrap(), &rules));
++        }
++        for ip in [
++            "10.0.0.2",
++            "::ffff:10.0.0.2",
++            "192.168.6.0",
++            "2001:db8:2::1",
++        ] {
++            assert!(!is_peer_allowed(ip.parse().unwrap(), &rules));
++        }
++        let peer = "10.0.0.1".parse().unwrap();
++        assert!(is_peer_allowed(peer, &[]));
++        assert!(is_peer_allowed(peer, &["::ffff:10.0.0.0/120".into()]));
++        assert!(!is_peer_allowed(peer, &["::/0".into()]));
++        assert!(!is_peer_allowed(peer, &["10.0.0.1/33".into()]));
++    }
++
++    #[test]
++    fn salted_password_and_challenge() {
++        assert!(hash_password("").is_err());
++        let stored = hash_password("correct horse").unwrap();
++        assert_ne!(stored, hash_password("correct horse").unwrap());
++        assert!(!stored.contains("correct horse"));
++        assert!(verify_password("correct horse", &stored));
++        assert!(!verify_password("wrong", &stored));
++        assert!(!verify_password("", &stored));
++        assert!(!verify_password("wrong", "wrong"));
++        let (salt, key) = credentials(&stored).unwrap();
++        assert_eq!(derive_key("correct horse", salt).unwrap(), key);
++        assert!(derive_key("", salt).is_err());
++        assert!(derive_key("correct horse", "invalid").is_err());
++    }
++
++    #[test]
++    fn challenge_binds_the_response() {
++        let key = [42; 32];
++        let response = challenge_response(&key, "first");
++        assert!(verify_response(&key, "first", &response));
++        assert!(!verify_response(&key, "second", &response));
++        assert!(!verify_response(&[43; 32], "first", &response));
++        assert!(!verify_response(&key, "first", &[]));
++    }
++
++    #[test]
++    fn write_and_validate() {
++        let dir = std::env::temp_dir().join(format!("mini-config-{}", std::process::id()));
++        fs::create_dir(&dir).unwrap();
++        let file = dir.join("config.toml");
++        std::env::set_var("RUSTDESK_MINI_CONFIG", &file);
++        fs::write(&file, "[network]\nport = 4401\n[tray]\nenabled = false").unwrap();
++        set_password_in_config("never store this").unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
++            assert!(check_config_and_acl().is_ok());
++            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
++            assert!(check_config_and_acl().is_err());
++        }
++        let mut cfg = load_config().unwrap();
++        assert_eq!(cfg.network.port, 4401);
++        assert!(!cfg.tray.enabled);
++        assert!(!fs::read_to_string(&file)
++            .unwrap()
++            .contains("never store this"));
++        cfg.network.max_connections = 0;
++        assert!(cfg.validate().is_err());
++        cfg.network.max_connections = 1;
++        cfg.network.allowed_ips.push("invalid".into());
++        assert!(cfg.validate().is_err());
++        std::env::remove_var("RUSTDESK_MINI_CONFIG");
++        fs::remove_file(file).unwrap();
++        fs::remove_dir(dir).unwrap();
++    }
++}
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 07feeec..ad39a82 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -15,16 +15,44 @@ pub async fn start_direct_server() {
+ }
+ 
+ async fn listen() -> ResultType<()> {
+-    let listener = tokio::net::TcpListener::bind("127.0.0.1:21118").await?;
++    let cfg = crate::mini_config::check_config_and_acl()?;
++    let (salt, key) = crate::mini_config::credentials(&cfg.auth.permanent_password_hash)?;
++    let network = cfg.network;
++    let listener = tokio::net::TcpListener::bind((network.listen_addr, network.port)).await?;
++    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(network.max_connections));
+     let server = crate::server::new();
+     loop {
+         let (stream, addr) = listener.accept().await?;
++        if !crate::mini_config::is_peer_allowed(addr.ip(), &network.allowed_ips) {
++            hbb_common::throttled_log!(
++                std::time::Duration::from_secs(5),
++                warn,
++                "Rejected direct peer {addr}"
++            );
++            continue;
++        }
++        let Ok(permit) = permits.clone().try_acquire_owned() else {
++            continue;
++        };
++        let meta = crate::server::ConnectionMeta {
++            credentials: Some((salt.to_owned(), key)),
++            ..Default::default()
++        };
+         let server = server.clone();
+         tokio::spawn(async move {
+-            let Ok(local) = stream.local_addr() else { return };
++            let _permit = permit;
++            let Ok(local) = stream.local_addr() else {
++                return;
++            };
+             if let Err(err) = crate::server::create_tcp_connection(
+-                server, Stream::from(stream, local), addr, false, Default::default(),
+-            ).await {
++                server,
++                Stream::from(stream, local),
++                addr,
++                false,
++                meta,
++            )
++            .await
++            {
+                 log::trace!("Direct session ended: {err}");
+             }
+         });
+diff --git a/src/server.rs b/src/server.rs
+index 7852f5c..7ed47ad 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -88,6 +88,7 @@ type ConnMap = HashMap<i32, ConnInner>;
+ 
+ #[derive(Clone, Default)]
+ pub struct ConnectionMeta {
++    pub(crate) credentials: Option<(String, [u8; 32])>,
+     pub control_permissions: Option<ControlPermissions>,
+     pub controlled_context: Option<ControlledContext>,
+     pub is_kcp: bool,
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 7bcac33..2412b13 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -28,14 +28,9 @@ use cidr_utils::cidr::IpCidr;
+ #[cfg(target_os = "android")]
+ use hbb_common::protobuf::EnumOrUnknown;
+ use hbb_common::{
+-    config::{
+-        self, decode_permanent_password_h1_from_storage, decode_preset_password_h1_from_storage,
+-        local_permanent_password_storage_is_usable_for_auth,
+-        preset_permanent_password_storage_is_usable_for_auth, Config,
+-    },
++    config::{self, Config},
+     futures::{SinkExt, StreamExt},
+     get_time, get_version_number,
+-    password_security::{self as password, ApproveMode},
+     sha2::{Digest, Sha256},
+     sleep, timeout,
+     tokio::{
+@@ -216,18 +211,6 @@ lazy_static::lazy_static! {
+ #[cfg(target_os = "windows")]
+ const TERMINAL_OS_LOGIN_FAILED_MSG: &str = "Incorrect username or password.";
+ 
+-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+-    if a.len() != b.len() {
+-        return false;
+-    }
+-    // Avoid data-dependent early exits.
+-    let mut x: u8 = 0;
+-    for i in 0..a.len() {
+-        x |= a[i] ^ b[i];
+-    }
+-    x == 0
+-}
+-
+ fn peer_close_timeout(
+     stream: &Stream,
+     is_kcp: bool,
+@@ -386,6 +369,7 @@ pub struct Connection<'a> {
+     stream: &'a mut Stream,
+     server: super::ServerPtrWeak,
+     hash: Hash,
++    permanent_key: [u8; 32],
+     read_jobs: Vec<fs::TransferJob>,
+     timer: crate::RustDeskInterval,
+     file_timer: crate::RustDeskInterval,
+@@ -586,6 +570,7 @@ impl Connection<'_> {
+         unauthorized: UnauthorizedID,
+     ) -> (Option<Duration>, Option<UnauthorizedID>) {
+         let super::ConnectionMeta {
++            credentials,
+             control_permissions,
+             controlled_context,
+             is_kcp,
+@@ -596,10 +581,12 @@ impl Connection<'_> {
+         let _raii_id = raii::ConnectionID::new(id);
+         let _raii_control_permissions_id =
+             raii::ControlPermissionsID::new(id, &control_permissions);
+-        let salt = Config::get_effective_permanent_password_salt();
++        let Some((salt, permanent_key)) = credentials else {
++            return (None, Some(unauthorized));
++        };
+         let hash = Hash {
+             salt,
+-            challenge: Config::get_auto_password(6),
++            challenge: Config::get_auto_password(32),
+             ..Default::default()
+         };
+         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
+@@ -624,7 +611,7 @@ impl Connection<'_> {
+                 tx: Some(tx),
+                 tx_video: Some(tx_video),
+             },
+-            require_2fa: crate::auth_2fa::get_2fa(None),
++            require_2fa: None,
+             awaiting_2fa: false,
+             trusted_device: None,
+             // Defer display enumeration until login succeeds. Monitor login replaces this
+@@ -633,6 +620,7 @@ impl Connection<'_> {
+             stream,
+             server,
+             hash,
++            permanent_key,
+             read_jobs: Vec::new(),
+             timer: crate::rustdesk_interval(time::interval(SEC30)),
+             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
+@@ -810,17 +798,7 @@ impl Connection<'_> {
+                 }
+                 Some(data) = rx_from_cm.recv() => {
+                     match data {
+-                        ipc::Data::Authorize => {
+-                            conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+-                            conn.trusted_device = None;
+-                            conn.require_2fa.take();
+-                            if !conn.send_logon_response_and_keep_alive().await {
+-                                break;
+-                            }
+-                            if conn.port_forward_socket.is_some() {
+-                                break;
+-                            }
+-                        }
++                        ipc::Data::Authorize => {}
+                         ipc::Data::Close => {
+                             conn.chat_unanswered = false; // seen
+                             conn.file_transferred = false; //seen
+@@ -1600,16 +1578,6 @@ impl Connection<'_> {
+ 
+     async fn on_open(&mut self, addr: SocketAddr) -> bool {
+         log::debug!("#{} Connection opened from {}.", self.inner.id, addr);
+-        if !self.check_whitelist(&addr).await {
+-            return false;
+-        }
+-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-        if crate::is_server() && Config::get_option("allow-only-conn-window-open") == "Y" {
+-            if !crate::check_process("", !crate::platform::is_root()) {
+-                self.send_login_error("The main window is not open").await;
+-                return false;
+-            }
+-        }
+         self.ip = addr.ip().to_string();
+         let mut msg_out = Message::new();
+         msg_out.set_hash(self.hash.clone());
+@@ -1901,39 +1869,6 @@ impl Connection<'_> {
+         if self.authorized {
+             return true;
+         }
+-        if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
+-            self.require_2fa.as_ref().map(|totp| {
+-                let bot = crate::auth_2fa::TelegramBot::get();
+-                let bot = match bot {
+-                    Ok(Some(bot)) => bot,
+-                    Err(err) => {
+-                        log::error!("Failed to get telegram bot: {}", err);
+-                        return;
+-                    }
+-                    _ => return,
+-                };
+-                let code = totp.generate_current();
+-                if let Ok(code) = code {
+-                    let text = format!(
+-                        "2FA code: {}\n\nA new connection has been established to your device with ID {}. The source IP address is {}.",
+-                        code,
+-                        Config::get_id(),
+-                        self.ip,
+-                    );
+-                    tokio::spawn(async move {
+-                        if let Err(err) =
+-                            crate::auth_2fa::send_2fa_code_to_telegram(&text, bot).await
+-                        {
+-                            log::error!("Failed to send 2fa code to telegram bot: {}", err);
+-                        }
+-                    });
+-                }
+-            });
+-            self.awaiting_2fa = true;
+-            self.send_login_error(crate::client::REQUIRE_2FA).await;
+-            // Keep the connection alive so the client can continue with 2FA.
+-            return true;
+-        }
+         self.awaiting_2fa = false;
+         // The later check also covers revocation while connection setup awaits.
+         if !self.check_trusted_device().await {
+@@ -1955,10 +1890,6 @@ impl Connection<'_> {
+         self.lr.trusted_device_v2_token.clear();
+         self.authorized = true;
+         self.unauthorized_id = None;
+-        // One-time means gone once it has let a peer in, not once that peer
+-        // leaves. This session's later logins come in on the password the
+-        // session remembers, so they are not affected.
+-        password::update_temporary_password();
+         // Releases the budget `check_id_whitelist` charges against this address: only a peer
+         // that got this far proved more than a self-reported id.
+         self.clear_id_whitelist_failures();
+@@ -2615,180 +2546,6 @@ impl Connection<'_> {
+         self.input_key(key_event, true);
+     }
+ 
+-    fn verify_h1(&self, h1: &[u8]) -> bool {
+-        let mut hasher2 = Sha256::new();
+-        hasher2.update(h1);
+-        hasher2.update(self.hash.challenge.as_bytes());
+-        // A normal `==` on slices may short-circuit on the first mismatch, which can leak how many leading
+-        // bytes matched via timing. In typical remote scenarios this is difficult to exploit due to network
+-        // jitter, changing challenges, and login attempt throttling, but a constant-time comparison here is
+-        // low-cost defensive programming.
+-        constant_time_eq(&hasher2.finalize()[..], &self.lr.password[..])
+-    }
+-
+-    fn validate_password_plain(&self, password: &str) -> bool {
+-        if password.is_empty() {
+-            return false;
+-        }
+-
+-        let mut hasher = Sha256::new();
+-        hasher.update(password.as_bytes());
+-        hasher.update(self.hash.salt.as_bytes());
+-        let h1_plain = hasher.finalize();
+-        self.verify_h1(&h1_plain[..])
+-    }
+-
+-    fn validate_password_storage(&self, storage: &str) -> bool {
+-        if storage.is_empty() {
+-            return false;
+-        }
+-
+-        // Use strict decode success to detect hashed storage.
+-        // If decode fails, treat as legacy plaintext storage for compatibility.
+-        if let Some(h1) = decode_permanent_password_h1_from_storage(storage) {
+-            return self.verify_h1(&h1[..]);
+-        }
+-
+-        // Legacy plaintext storage path.
+-        self.validate_password_plain(storage)
+-    }
+-
+-    fn validate_preset_password_storage(&self, storage: &str, salt: &str) -> bool {
+-        if salt.is_empty() {
+-            return self.validate_password_plain(storage);
+-        }
+-        let Some(h1) = decode_preset_password_h1_from_storage(storage) else {
+-            return false;
+-        };
+-        self.verify_h1(&h1[..])
+-    }
+-
+-    // This is coarse brute-force protection for the current temporary password value.
+-    // We only care whether the active temporary password itself was presented correctly,
+-    // not whether later authorization steps succeed. A successful temporary-password
+-    // match clears this state immediately, and the counter also resets whenever the
+-    // temporary password changes or is rotated.
+-    fn check_update_temporary_password(&self, temporary_password_success: bool) {
+-        const MAX_CONSECUTIVE_FAILURES: i32 = 10;
+-        #[derive(Default)]
+-        struct State {
+-            password: String,
+-            failures: i32,
+-        }
+-        lazy_static::lazy_static! {
+-            static ref TEMPORARY_PASSWORD_FAILURES: Mutex<State> =
+-                Mutex::new(State::default());
+-        }
+-
+-        if !password::temporary_enabled() {
+-            return;
+-        }
+-
+-        let mut state = TEMPORARY_PASSWORD_FAILURES.lock().unwrap();
+-        let current_password = password::temporary_password();
+-        if current_password.is_empty() {
+-            return;
+-        }
+-        if state.password != current_password {
+-            state.password = current_password;
+-            state.failures = 0;
+-        }
+-
+-        if temporary_password_success {
+-            state.failures = 0;
+-            return;
+-        }
+-        state.failures += 1;
+-
+-        if state.failures < MAX_CONSECUTIVE_FAILURES {
+-            return;
+-        }
+-
+-        password::update_temporary_password();
+-        let new_password = password::temporary_password();
+-        log::warn!(
+-            "Temporary password rotated after too many consecutive wrong attempts: failures={}, ip={}",
+-            state.failures,
+-            self.ip,
+-        );
+-        state.password = new_password;
+-        state.failures = 0;
+-    }
+-
+-    fn validate_password(&mut self, allow_permanent_password: bool) -> bool {
+-        if password::temporary_enabled() {
+-            let password = password::temporary_password();
+-            if self.validate_password_plain(&password) {
+-                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
+-                raii::AuthedConnID::update_or_insert_session(
+-                    self.session_key(),
+-                    Some(password),
+-                    Some(false),
+-                );
+-                self.check_update_temporary_password(true);
+-                return true;
+-            }
+-        }
+-        if password::permanent_enabled() || allow_permanent_password {
+-            let print_fallback = || {
+-                if allow_permanent_password && !password::permanent_enabled() {
+-                    log::info!("Permanent password accepted via logon-screen fallback");
+-                }
+-            };
+-            // Strictly check storage usability before auth so malformed encrypted/hash storage
+-            // cannot fall back to being accepted as legacy plaintext.
+-            let (local_storage, local_salt) =
+-                Config::get_local_permanent_password_storage_and_salt();
+-            if !local_storage.is_empty() {
+-                if local_permanent_password_storage_is_usable_for_auth(&local_storage, &local_salt)
+-                    && self.validate_password_storage(&local_storage)
+-                {
+-                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+-                    print_fallback();
+-                    return true;
+-                }
+-            } else {
+-                let (hard, salt) = Config::get_preset_password_storage_and_salt();
+-                if preset_permanent_password_storage_is_usable_for_auth(&hard, &salt)
+-                    && self.validate_preset_password_storage(&hard, &salt)
+-                {
+-                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
+-                    print_fallback();
+-                    return true;
+-                }
+-            }
+-        }
+-        false
+-    }
+-
+-    fn is_recent_session(&mut self, tfa: bool) -> bool {
+-        SESSIONS
+-            .lock()
+-            .unwrap()
+-            .retain(|_, s| s.last_recv_time.lock().unwrap().elapsed() < SESSION_TIMEOUT);
+-        let session = SESSIONS
+-            .lock()
+-            .unwrap()
+-            .get(&self.session_key())
+-            .map(|s| s.to_owned());
+-        // last_recv_time is a mutex variable shared with connection, can be updated lively.
+-        if let Some(session) = session {
+-            if !self.lr.password.is_empty()
+-                && (tfa && session.tfa
+-                    || !tfa && self.validate_password_plain(&session.random_password))
+-            {
+-                if tfa {
+-                    self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
+-                } else {
+-                    self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::TemporaryPassword);
+-                }
+-                log::info!("is recent session");
+-                return true;
+-            }
+-        }
+-        false
+-    }
+-
+     #[inline]
+     pub fn is_permission_enabled_locally(enable_prefix_option: &str) -> bool {
+         #[cfg(feature = "flutter")]
+@@ -3008,15 +2765,12 @@ impl Connection<'_> {
+             }
+             self.awaiting_2fa = false;
+             self.trusted_device = None;
+-            if !self.authorized {
+-                self.require_2fa = crate::auth_2fa::get_2fa(None);
+-            }
+             self.handle_login_request_without_validation(&lr).await;
+             if self.authorized {
+                 return true;
+             }
+             self.reset_session_scope_for_login();
+-            if !self.check_id_whitelist().await {
++            if matches!(lr.union, Some(login_request::Union::PortForward(_))) {
+                 return false;
+             }
+             match lr.union {
+@@ -3109,124 +2863,30 @@ impl Connection<'_> {
+                 return false;
+             }
+ 
+-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-            if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+-                self.try_start_cm_ipc();
+-            }
+-
+-            // https://github.com/rustdesk/rustdesk-server-pro/discussions/646
+-            // `is_logon` is used to check login with `OPTION_ALLOW_LOGON_SCREEN_PASSWORD` == "Y".
+-            // `is_logon_ui()` is a fallback for logon UI detection on Windows.
+-            #[cfg(target_os = "windows")]
+-            let is_logon = || {
+-                crate::platform::is_prelogin() || crate::platform::is_locked() || {
+-                    match crate::platform::is_logon_ui() {
+-                        Ok(result) => result,
+-                        Err(e) => {
+-                            log::error!("Failed to detect logon UI: {:?}", e);
+-                            false
+-                        }
+-                    }
+-                }
+-            };
+-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+-            let is_logon = || crate::platform::is_prelogin() || crate::platform::is_locked();
+-            #[cfg(any(target_os = "android", target_os = "ios"))]
+-            let is_logon = || crate::platform::is_prelogin();
+-
+-            let allow_logon_screen_password =
+-                crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
+-                    && is_logon();
+-
+-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+-                || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
+-            {
+-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
+-                    {
+-                        return keep_alive;
+-                    }
+-                }
+-                self.try_start_cm(lr.my_id, lr.my_name, false);
+-                if hbb_common::get_version_number(&lr.version)
+-                    >= hbb_common::get_version_number("1.2.0")
+-                {
+-                    self.send_login_error(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
+-                        .await;
+-                }
++            if lr.password.is_empty() {
+                 return true;
+-            } else if self.is_recent_session(false) {
+-                if !self.send_logon_response_and_keep_alive().await {
+-                    return false;
+-                }
+-                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+-            } else if lr.password.is_empty() {
+-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+-                    if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
+-                    {
+-                        return keep_alive;
+-                    }
+-                }
+-                self.try_start_cm(lr.my_id, lr.my_name, false);
+-            } else {
+-                let (failure, res) = self.check_failure(0).await;
+-                if !res {
+-                    return true;
+-                }
+-                if !self.validate_password(allow_logon_screen_password) {
+-                    self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
+-                    self.check_update_temporary_password(false);
+-                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
+-                        .await;
+-                    self.try_start_cm(lr.my_id, lr.my_name, false);
+-                } else {
+-                    self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
+-                    if !self.begin_trusted_device().await {
+-                        return false;
+-                    }
+-                    if !self.send_logon_response_and_keep_alive().await {
+-                        return false;
+-                    }
+-                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+-                }
+             }
+-        } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {
+-            // A 2FA response may arrive after click authorization has completed.
+-            // Ignore it unless this connection is still waiting for the response.
+-            if !self.awaiting_2fa {
++            let (failure, allowed) = self.check_failure(0).await;
++            if !allowed {
+                 return true;
+             }
+-            let (failure, res) = self.check_failure(1).await;
+-            if !res {
++            let valid = crate::mini_config::verify_response(
++                &self.permanent_key,
++                &self.hash.challenge,
++                &self.lr.password,
++            );
++            self.update_failure_with_scope(failure, valid, 0, FailureScope::Default);
++            if !valid {
++                self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG).await;
+                 return true;
+             }
+-            if let Some(totp) = self.require_2fa.as_ref() {
+-                if let Ok(res) = totp.check_current(&tfa.code) {
+-                    if res {
+-                        self.update_failure(failure, true, 1);
+-                        self.require_2fa.take();
+-                        self.set_conn_audit_two_factor(ConnAuditTwoFactor::Totp);
+-                        if let Some(attempt) = self.trusted_device.as_mut() {
+-                            attempt.enroll = tfa.trust_this_device;
+-                        }
+-                        raii::AuthedConnID::set_session_2fa(self.session_key());
+-                        if !self.send_logon_response_and_keep_alive().await {
+-                            return false;
+-                        }
+-                        self.try_start_cm(
+-                            self.lr.my_id.to_owned(),
+-                            self.lr.my_name.to_owned(),
+-                            self.authorized,
+-                        );
+-                    } else {
+-                        self.update_failure(failure, false, 1);
+-                        self.send_login_error(crate::client::LOGIN_MSG_2FA_WRONG)
+-                            .await;
+-                    }
+-                }
++            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PermanentPassword);
++            if !self.send_logon_response_and_keep_alive().await {
++                return false;
+             }
++            #[cfg(not(any(target_os = "android", target_os = "ios")))]
++            self.try_start_cm_ipc();
++            self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+         } else if let Some(message::Union::TestDelay(t)) = msg.union {
+             if t.from_client {
+                 let mut msg_out = Message::new();
+@@ -3243,50 +2903,6 @@ impl Connection<'_> {
+                     self.network_delay = new_delay;
+                 }
+             }
+-        } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
+-            #[cfg(feature = "flutter")]
+-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-            if let Some(lr) = _s.lr.clone().take() {
+-                SWITCH_SIDES_UUID
+-                    .lock()
+-                    .unwrap()
+-                    .retain(|_, v| v.0.elapsed() < SWITCH_SIDES_UUID_TTL);
+-                let uuid_old = SWITCH_SIDES_UUID.lock().unwrap().remove(&lr.my_id);
+-                if let Ok(uuid) = uuid::Uuid::from_slice(_s.uuid.to_vec().as_ref()) {
+-                    if let Some((_instant, uuid_old)) = uuid_old {
+-                        if uuid == uuid_old {
+-                            if lr.union.is_some() {
+-                                log::warn!(
+-                                    "Rejected switch sides response for non-remote-desktop session; closing connection"
+-                                );
+-                                self.send_login_error_before_close("Connection not allowed")
+-                                    .await;
+-                                return false;
+-                            }
+-                            self.reset_session_scope_for_login();
+-                            self.handle_login_request_without_validation(&lr).await;
+-                            // Switching sides authorizes without a password, so it must not bypass
+-                            // the whitelist, which can be a locked policy pushed by the server.
+-                            if !self.check_id_whitelist().await {
+-                                return false;
+-                            }
+-                            self.from_switch = true;
+-                            self.trusted_device = None;
+-                            self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
+-                            if !self.send_logon_response_and_keep_alive().await {
+-                                return false;
+-                            }
+-                            self.try_start_cm(
+-                                lr.my_id.clone(),
+-                                lr.my_name.clone(),
+-                                self.authorized,
+-                            );
+-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-                            self.try_start_cm_ipc();
+-                        }
+-                    }
+-                }
+-            }
+         } else if self.authorized {
+             if self.port_forward_socket.is_some() {
+                 return true;
