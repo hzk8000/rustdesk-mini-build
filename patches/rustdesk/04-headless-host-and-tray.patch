@@ -1,0 +1,2792 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index ab2c2fe..af783f3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -20,12 +20,17 @@ path = "src/naming.rs"
+ name = "service"
+ path = "src/service.rs"
+ 
++[[bin]]
++name = "rustdesk-mini-host"
++path = "src/bin/rustdesk_mini_host.rs"
++
+ [features]
+ inline = []
+ use_samplerate = []
+ use_rubato = []
+ use_dasp = []
+ flutter = ["flutter_rust_bridge"]
++sciter = ["dep:sciter-rs"]
+ default = []
+ hwcodec = ["scrap/hwcodec"]
+ vram = ["scrap/vram"]
+@@ -89,7 +94,7 @@ reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-t
+ 
+ [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+ mac_address = "1.1"
+-sciter-rs = { git = "https://github.com/rustdesk-org/rust-sciter", branch = "dyn" }
++sciter-rs = { git = "https://github.com/rustdesk-org/rust-sciter", branch = "dyn", optional = true }
+ sys-locale = "0.3"
+ enigo = { path = "libs/enigo", features = [ "with_serde" ] }
+ clipboard = { path = "libs/clipboard" }
+@@ -116,6 +121,25 @@ winapi = { version = "0.3", features = [
+     "cfgmgr32",
+     "ioapiset",
+     "winspool",
++    "winsvc",
++    "namedpipeapi",
++    "securitybaseapi",
++    "sddl",
++    "fileapi",
++    "handleapi",
++    "minwinbase",
++    "winbase",
++    "winnt",
++    "winerror",
++    "errhandlingapi",
++    "wingdi",
++    "libloaderapi",
++    "processthreadsapi",
++    "minwindef",
++    "windef",
++    "consoleapi",
++    "processenv",
++    "wincon",
+ ] }
+ windows = { version = "0.61", features = [
+     "Wdk_Foundation",
+diff --git a/src/bin/rustdesk_mini_host.rs b/src/bin/rustdesk_mini_host.rs
+new file mode 100644
+index 0000000..a95c7dc
+--- /dev/null
++++ b/src/bin/rustdesk_mini_host.rs
+@@ -0,0 +1,3 @@
++fn main() -> std::process::ExitCode {
++    librustdesk::mini_host::main_entry()
++}
+diff --git a/src/client/file_trait.rs b/src/client/file_trait.rs
+index 5c2372d..da3c77b 100644
+--- a/src/client/file_trait.rs
++++ b/src/client/file_trait.rs
+@@ -31,11 +31,14 @@ pub trait FileManager: Interface {
+         fs::update_next_job_id(id);
+     }
+ 
+-    #[cfg(not(any(
+-        target_os = "android",
+-        target_os = "ios",
+-        feature = "flutter"
+-    )))]
++    #[cfg(all(
++        feature = "sciter",
++        not(any(
++            target_os = "android",
++            target_os = "ios",
++            feature = "flutter"
++        ))
++    ))]
+     fn read_dir(&self, path: String, include_hidden: bool) -> sciter::Value {
+         match fs::read_dir(&fs::get_path(&path), include_hidden) {
+             Err(_) => sciter::Value::null(),
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+index a4b3b82..f41e959 100644
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -2,7 +2,7 @@
+ use crate::flutter;
+ #[cfg(target_os = "windows")]
+ use crate::platform::windows::{get_char_from_vk, get_unicode_from_vk};
+-#[cfg(not(feature = "flutter"))]
++#[cfg(all(feature = "sciter", not(feature = "flutter")))]
+ use crate::ui::CUR_SESSION;
+ use crate::ui_session_interface::{InvokeUiSession, Session};
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+@@ -549,7 +549,7 @@ static mut IS_LEFT_OPTION_DOWN: bool = false;
+ 
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+ fn get_keyboard_mode() -> String {
+-    #[cfg(not(feature = "flutter"))]
++    #[cfg(all(feature = "sciter", not(feature = "flutter")))]
+     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
+         return session.get_keyboard_mode();
+     }
+@@ -1090,7 +1090,7 @@ pub fn event_to_key_events(
+ }
+ 
+ pub fn send_key_event(key_event: &KeyEvent) {
+-    #[cfg(not(feature = "flutter"))]
++    #[cfg(all(feature = "sciter", not(feature = "flutter")))]
+     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
+         session.send_key_event(key_event);
+     }
+@@ -1102,7 +1102,7 @@ pub fn send_key_event(key_event: &KeyEvent) {
+ }
+ 
+ pub fn get_peer_platform() -> String {
+-    #[cfg(not(feature = "flutter"))]
++    #[cfg(all(feature = "sciter", not(feature = "flutter")))]
+     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
+         return session.peer_platform();
+     }
+diff --git a/src/lib.rs b/src/lib.rs
+index c82bb98..f21cb1f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,9 @@ mod server;
+ pub use self::server::*;
+ mod client;
+ pub mod mini_config;
++pub mod mini_ipc;
++pub mod mini_tray;
++pub mod mini_host;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
+ mod rendezvous_mediator;
+@@ -22,11 +25,14 @@ pub use self::rendezvous_mediator::*;
+ pub mod common;
+ #[cfg(not(any(target_os = "ios")))]
+ pub mod ipc;
+-#[cfg(not(any(
+-    target_os = "android",
+-    target_os = "ios",
+-    feature = "flutter"
+-)))]
++#[cfg(all(
++    feature = "sciter",
++    not(any(
++        target_os = "android",
++        target_os = "ios",
++        feature = "flutter"
++    ))
++))]
+ pub mod ui;
+ pub(crate) mod update_metadata;
+ pub(crate) mod update_hash;
+diff --git a/src/main.rs b/src/main.rs
+index 7cdbcb7..b1791cb 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -29,8 +29,11 @@ fn main() -> std::process::ExitCode {
+     // Preserve command failures, notably verified macOS offline update failures,
+     // as a non-zero process exit status for CLI callers.
+     let exit_code = match crate::core_main::core_main() {
+-        Some(crate::core_main::CoreMainAction::StartUi(mut args)) => {
+-            ui::start(&mut args);
++        Some(crate::core_main::CoreMainAction::StartUi(mut _args)) => {
++            #[cfg(feature = "sciter")]
++            ui::start(&mut _args);
++            #[cfg(not(feature = "sciter"))]
++            eprintln!("Sciter UI is disabled; use rustdesk-mini-host or build with --features flutter.");
+             std::process::ExitCode::SUCCESS
+         }
+         Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
+diff --git a/src/mini_host.rs b/src/mini_host.rs
+new file mode 100644
+index 0000000..8881f71
+--- /dev/null
++++ b/src/mini_host.rs
+@@ -0,0 +1,687 @@
++//! Headless Host CLI & Service runtime for `rustdesk-mini-host`.
++//!
++//! Supported CLI commands:
++//! - `--service`: Windows SCM `RustDeskMiniSvc` Session 0 service (or foreground host on Unix)
++//! - `--server`: Interactive-session capture/input/direct-TCP worker launched by `--service`
++//! - `--tray`: Minimal read-only Win32 system tray (status + one-click Disconnect)
++//! - `--set-password [--password-stdin]`: Set permanent password hash (admin/root required)
++//! - `--show-status [--json]`: Show network/ACL/connection status (NEVER outputs password/hash)
++//! - `--check-config`: Validate `config.toml` schema, password hash, and file/directory ACL
++
++use crate::{
++    mini_config::{self, MiniConfig},
++    mini_ipc::{self, HostState, HostStatus},
++    mini_tray,
++};
++use hbb_common::log;
++use serde::Serialize;
++use std::{
++    fs,
++    io::{self, BufRead, Write},
++    process::ExitCode,
++    sync::atomic::{AtomicBool, Ordering},
++};
++
++pub const MINI_HOST_SERVICE_NAME: &str = "RustDeskMiniSvc";
++
++static HEADLESS_HOST_MODE: AtomicBool = AtomicBool::new(false);
++
++#[inline]
++pub fn is_headless_host() -> bool {
++    HEADLESS_HOST_MODE.load(Ordering::Relaxed)
++}
++
++#[inline]
++pub fn set_headless_host(enabled: bool) {
++    HEADLESS_HOST_MODE.store(enabled, Ordering::Relaxed);
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum HostCliCommand {
++    Service,
++    Server,
++    Tray,
++    SetPassword { from_stdin: bool },
++    ShowStatus { json: bool },
++    CheckConfig,
++    Help,
++    Version,
++}
++
++pub fn parse_cli_args<I, S>(args: I) -> Result<HostCliCommand, String>
++where
++    I: IntoIterator<Item = S>,
++    S: AsRef<str>,
++{
++    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
++    if raw.is_empty() {
++        return Err("Missing command flag. Use --help to see supported options.".to_owned());
++    }
++    match raw[0].as_str() {
++        "--service" => {
++            if raw.len() > 1 {
++                return Err(format!("Unexpected extra argument for --service: {}", raw[1]));
++            }
++            Ok(HostCliCommand::Service)
++        }
++        "--server" => {
++            if raw.len() > 1 {
++                return Err(format!("Unexpected extra argument for --server: {}", raw[1]));
++            }
++            Ok(HostCliCommand::Server)
++        }
++        "--tray" => {
++            if raw.len() > 1 {
++                return Err(format!("Unexpected extra argument for --tray: {}", raw[1]));
++            }
++            Ok(HostCliCommand::Tray)
++        }
++        "--set-password" => {
++            let mut from_stdin = false;
++            for extra in &raw[1..] {
++                match extra.as_str() {
++                    "--password-stdin" => from_stdin = true,
++                    other => {
++                        return Err(format!(
++                            "Unsupported option '{other}' for --set-password (supported: --password-stdin)"
++                        ));
++                    }
++                }
++            }
++            Ok(HostCliCommand::SetPassword { from_stdin })
++        }
++        "--show-status" => {
++            let mut json = false;
++            for extra in &raw[1..] {
++                match extra.as_str() {
++                    "--json" => json = true,
++                    other => {
++                        return Err(format!(
++                            "Unsupported option '{other}' for --show-status (supported: --json)"
++                        ));
++                    }
++                }
++            }
++            Ok(HostCliCommand::ShowStatus { json })
++        }
++        "--check-config" => {
++            if raw.len() > 1 {
++                return Err(format!(
++                    "Unexpected extra argument for --check-config: {}",
++                    raw[1]
++                ));
++            }
++            Ok(HostCliCommand::CheckConfig)
++        }
++        "--help" | "-h" => Ok(HostCliCommand::Help),
++        "--version" | "-V" => Ok(HostCliCommand::Version),
++        other => Err(format!(
++            "Unknown command '{other}'. Use --help to see supported options."
++        )),
++    }
++}
++
++pub fn usage_text() -> &'static str {
++    "rustdesk-mini-host (Headless Direct-TCP Host)\n\
++\n\
++USAGE:\n\
++  rustdesk-mini-host --service\n\
++      Run as Windows SCM service (RustDeskMiniSvc) or foreground headless host.\n\
++  rustdesk-mini-host --tray\n\
++      Run minimal read-only Win32 system tray (status + Disconnect only).\n\
++  rustdesk-mini-host --set-password [--password-stdin]\n\
++      Set permanent password hash in config.toml (Administrator/root required).\n\
++  rustdesk-mini-host --show-status [--json]\n\
++      Show listening address, port, whitelist, connection limit, and live state.\n\
++  rustdesk-mini-host --check-config\n\
++      Validate config.toml schema, password hash, and secure file/dir ACL.\n\
++  rustdesk-mini-host --version | --help\n"
++}
++
++#[derive(Debug, Clone, Serialize)]
++pub struct StatusReport {
++    pub service_reachable: bool,
++    pub state: String,
++    pub active_peer_ip: Option<String>,
++    pub active_connections: usize,
++    pub listen_addr: String,
++    pub port: u16,
++    pub allowed_ips: Vec<String>,
++    pub max_connections: usize,
++    pub config_path: String,
++}
++
++impl StatusReport {
++    pub fn from_live(status: HostStatus, config_path: String) -> Self {
++        let state = match status.state {
++            HostState::Idle => "idle".to_owned(),
++            HostState::Connected => "connected".to_owned(),
++        };
++        Self {
++            service_reachable: true,
++            state,
++            active_peer_ip: status.active_peer_ip,
++            active_connections: status.active_connections,
++            listen_addr: status.listen_addr,
++            port: status.port,
++            allowed_ips: status.allowed_ips,
++            max_connections: status.max_connections,
++            config_path,
++        }
++    }
++
++    pub fn from_offline_config(cfg: &MiniConfig, config_path: String) -> Self {
++        Self {
++            service_reachable: false,
++            state: "offline".to_owned(),
++            active_peer_ip: None,
++            active_connections: 0,
++            listen_addr: cfg.network.listen_addr.to_string(),
++            port: cfg.network.port,
++            allowed_ips: cfg.network.allowed_ips.clone(),
++            max_connections: cfg.network.max_connections,
++            config_path,
++        }
++    }
++}
++
++pub fn format_status_report(report: &StatusReport, json: bool) -> String {
++    if json {
++        return serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_owned());
++    }
++    let allowed = if report.allowed_ips.is_empty() {
++        "(unrestricted - rely on firewall)".to_owned()
++    } else {
++        report.allowed_ips.join(", ")
++    };
++    let peer = report
++        .active_peer_ip
++        .as_deref()
++        .unwrap_or("(none)");
++    format!(
++        "Service Status   : {} (ipc={})\n\
++         Active Peer IP   : {}\n\
++         Active Sessions  : {} / {}\n\
++         Listen Address   : {}:{}\n\
++         Allowed IPs      : {}\n\
++         Config Path      : {}\n",
++        report.state,
++        if report.service_reachable {
++            "online"
++        } else {
++            "unreachable"
++        },
++        peer,
++        report.active_connections,
++        report.max_connections,
++        report.listen_addr,
++        report.port,
++        allowed,
++        report.config_path,
++    )
++}
++
++pub fn format_check_config_ok(cfg: &MiniConfig, path: &std::path::Path) -> String {
++    format!(
++        "[OK] Configuration and ACL check passed\n\
++         Config Path      : {}\n\
++         Listen Address   : {}:{}\n\
++         Allowed IP Rules : {}\n\
++         Max Connections  : {}\n\
++         Tray Enabled     : {} (allow_disconnect={})\n",
++        path.display(),
++        cfg.network.listen_addr,
++        cfg.network.port,
++        cfg.network.allowed_ips.len(),
++        cfg.network.max_connections,
++        cfg.tray.enabled,
++        cfg.tray.allow_disconnect,
++    )
++}
++
++#[cfg(windows)]
++pub fn is_current_process_admin() -> bool {
++    use std::ptr::null_mut;
++    use winapi::shared::minwindef::{BOOL, FALSE, TRUE};
++    use winapi::um::securitybaseapi::{AllocateAndInitializeSid, CheckTokenMembership, FreeSid};
++    use winapi::um::winnt::{
++        DOMAIN_ALIAS_RID_ADMINS, PSID, SECURITY_BUILTIN_DOMAIN_RID, SECURITY_NT_AUTHORITY,
++        SID_IDENTIFIER_AUTHORITY,
++    };
++
++    unsafe {
++        let mut nt_authority = SID_IDENTIFIER_AUTHORITY {
++            Value: SECURITY_NT_AUTHORITY,
++        };
++        let mut admin_group: PSID = null_mut();
++        let alloc_ok = AllocateAndInitializeSid(
++            &mut nt_authority,
++            2,
++            SECURITY_BUILTIN_DOMAIN_RID,
++            DOMAIN_ALIAS_RID_ADMINS,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            &mut admin_group,
++        );
++        if alloc_ok == FALSE || admin_group.is_null() {
++            return false;
++        }
++        let mut is_member: BOOL = FALSE;
++        let check_ok = CheckTokenMembership(null_mut(), admin_group, &mut is_member);
++        FreeSid(admin_group);
++        check_ok == TRUE && is_member == TRUE
++    }
++}
++
++#[cfg(unix)]
++pub fn is_current_process_admin() -> bool {
++    unsafe { hbb_common::libc::geteuid() == 0 }
++}
++
++#[cfg(not(any(windows, unix)))]
++pub fn is_current_process_admin() -> bool {
++    false
++}
++
++fn ensure_config_parent_dir() -> io::Result<()> {
++    let path = mini_config::config_path();
++    if let Some(parent) = path.parent() {
++        if !parent.exists() {
++            fs::create_dir_all(parent)?;
++            #[cfg(unix)]
++            {
++                use std::os::unix::fs::PermissionsExt;
++                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Core testable implementation of `--set-password`.
++pub fn execute_set_password<R: BufRead, W: Write>(
++    from_stdin: bool,
++    is_admin: bool,
++    mut reader: R,
++    mut prompt_out: W,
++) -> io::Result<()> {
++    if !is_admin {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            "Administrator/root privileges are required to run --set-password",
++        ));
++    }
++    let password = if from_stdin {
++        let mut line = String::new();
++        reader.read_line(&mut line)?;
++        line.trim_end_matches(['\r', '\n']).to_owned()
++    } else {
++        write!(prompt_out, "Enter permanent password: ")?;
++        prompt_out.flush()?;
++        let mut first = String::new();
++        reader.read_line(&mut first)?;
++        let first = first.trim_end_matches(['\r', '\n']).to_owned();
++        write!(prompt_out, "Confirm permanent password: ")?;
++        prompt_out.flush()?;
++        let mut second = String::new();
++        reader.read_line(&mut second)?;
++        let second = second.trim_end_matches(['\r', '\n']).to_owned();
++        if first != second {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "Passwords do not match",
++            ));
++        }
++        first
++    };
++    if password.trim().is_empty() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Password must not be empty",
++        ));
++    }
++    ensure_config_parent_dir()?;
++    mini_config::set_password_in_config(&password)
++}
++
++#[cfg(windows)]
++fn read_interactive_password_no_echo() -> io::Result<String> {
++    use winapi::shared::minwindef::DWORD;
++    use winapi::um::consoleapi::{GetConsoleMode, SetConsoleMode};
++    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
++    use winapi::um::processenv::GetStdHandle;
++    use winapi::um::winbase::STD_INPUT_HANDLE;
++    use winapi::um::wincon::ENABLE_ECHO_INPUT;
++
++    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
++    let mut old_mode: DWORD = 0;
++    let echo_disabled = !handle.is_null()
++        && handle != INVALID_HANDLE_VALUE
++        && unsafe { GetConsoleMode(handle, &mut old_mode) != 0 }
++        && unsafe { SetConsoleMode(handle, old_mode & !ENABLE_ECHO_INPUT) != 0 };
++
++    let mut line = String::new();
++    let res = io::stdin().read_line(&mut line);
++
++    if echo_disabled {
++        unsafe {
++            SetConsoleMode(handle, old_mode);
++        }
++        eprintln!();
++    }
++    res?;
++    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
++}
++
++fn run_set_password_cli(from_stdin: bool) -> io::Result<()> {
++    if !is_current_process_admin() {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            "Administrator/root privileges are required to run --set-password",
++        ));
++    }
++    if from_stdin {
++        let stdin = io::stdin();
++        return execute_set_password(true, true, stdin.lock(), io::stderr());
++    }
++    #[cfg(windows)]
++    {
++        eprint!("Enter permanent password: ");
++        let _ = io::stderr().flush();
++        let first = read_interactive_password_no_echo()?;
++        eprint!("Confirm permanent password: ");
++        let _ = io::stderr().flush();
++        let second = read_interactive_password_no_echo()?;
++        if first != second {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "Passwords do not match",
++            ));
++        }
++        if first.trim().is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "Password must not be empty",
++            ));
++        }
++        ensure_config_parent_dir()?;
++        mini_config::set_password_in_config(&first)
++    }
++    #[cfg(not(windows))]
++    {
++        let stdin = io::stdin();
++        execute_set_password(false, true, stdin.lock(), io::stderr())
++    }
++}
++
++pub fn collect_status_report() -> io::Result<StatusReport> {
++    let cfg_path = mini_config::config_path().display().to_string();
++    match mini_ipc::query_status() {
++        Ok(live) => Ok(StatusReport::from_live(live, cfg_path)),
++        Err(_) => {
++            let cfg = mini_config::load_config()?;
++            Ok(StatusReport::from_offline_config(&cfg, cfg_path))
++        }
++    }
++}
++
++/// Runs the headless host server worker (`--server` on Windows Session N, or `--service` on Unix).
++pub fn run_headless_server() -> io::Result<()> {
++    set_headless_host(true);
++    if !crate::common::global_init() {
++        return Err(io::Error::new(
++            io::ErrorKind::Other,
++            "Global initialization failed",
++        ));
++    }
++    hbb_common::init_log(false, "mini-host-server");
++    let cfg = mini_config::check_config_and_acl()?;
++    let tracker = mini_ipc::global_tracker();
++    tracker.set_network_info(&cfg);
++
++    crate::common::set_server_running(true);
++    #[cfg(windows)]
++    base::platform::windows::start_cpu_performance_monitor();
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    crate::server::input_service::fix_key_down_timeout_loop();
++    #[cfg(feature = "hwcodec")]
++    scrap::hwcodec::start_check_process();
++
++    let rt = hbb_common::tokio::runtime::Runtime::new()?;
++    rt.block_on(async move {
++        #[cfg(not(any(target_os = "android", target_os = "ios")))]
++        hbb_common::tokio::spawn(crate::ui_cm_interface::run_headless_cm());
++        mini_ipc::spawn_ipc_server(tracker);
++        log::info!(
++            "rustdesk-mini-host listening on {}:{}",
++            cfg.network.listen_addr,
++            cfg.network.port
++        );
++        crate::start_direct_server().await;
++    });
++    crate::common::global_clean();
++    Ok(())
++}
++
++pub fn main_entry() -> ExitCode {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let cmd = match parse_cli_args(&args) {
++        Ok(c) => c,
++        Err(msg) => {
++            eprintln!("Error: {msg}\n\n{}", usage_text());
++            return ExitCode::FAILURE;
++        }
++    };
++
++    match cmd {
++        HostCliCommand::Help => {
++            print!("{}", usage_text());
++            ExitCode::SUCCESS
++        }
++        HostCliCommand::Version => {
++            println!("rustdesk-mini-host {}", crate::VERSION);
++            ExitCode::SUCCESS
++        }
++        HostCliCommand::CheckConfig => {
++            let path = mini_config::config_path();
++            match mini_config::check_config_and_acl() {
++                Ok(cfg) => {
++                    print!("{}", format_check_config_ok(&cfg, &path));
++                    ExitCode::SUCCESS
++                }
++                Err(err) => {
++                    eprintln!("[FAIL] Configuration/ACL check failed ({}): {err}", path.display());
++                    ExitCode::FAILURE
++                }
++            }
++        }
++        HostCliCommand::ShowStatus { json } => match collect_status_report() {
++            Ok(report) => {
++                println!("{}", format_status_report(&report, json));
++                ExitCode::SUCCESS
++            }
++            Err(err) => {
++                eprintln!("[FAIL] Unable to load host status: {err}");
++                ExitCode::FAILURE
++            }
++        },
++        HostCliCommand::SetPassword { from_stdin } => match run_set_password_cli(from_stdin) {
++            Ok(()) => {
++                println!(
++                    "[OK] Permanent password hash updated in {}",
++                    mini_config::config_path().display()
++                );
++                ExitCode::SUCCESS
++            }
++            Err(err) => {
++                eprintln!("[FAIL] --set-password failed: {err}");
++                ExitCode::FAILURE
++            }
++        },
++        HostCliCommand::Tray => {
++            set_headless_host(true);
++            hbb_common::init_log(false, "mini-host-tray");
++            match mini_tray::run_tray() {
++                Ok(()) => ExitCode::SUCCESS,
++                Err(err) => {
++                    eprintln!("[FAIL] --tray failed: {err}");
++                    ExitCode::FAILURE
++                }
++            }
++        }
++        HostCliCommand::Server => match run_headless_server() {
++            Ok(()) => ExitCode::SUCCESS,
++            Err(err) => {
++                eprintln!("[FAIL] --server failed: {err}");
++                ExitCode::FAILURE
++            }
++        },
++        HostCliCommand::Service => {
++            set_headless_host(true);
++            #[cfg(windows)]
++            {
++                hbb_common::init_log(false, "mini-host-service");
++                crate::platform::windows::start_mini_os_service();
++                ExitCode::SUCCESS
++            }
++            #[cfg(not(windows))]
++            {
++                match run_headless_server() {
++                    Ok(()) => ExitCode::SUCCESS,
++                    Err(err) => {
++                        eprintln!("[FAIL] --service failed: {err}");
++                        ExitCode::FAILURE
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cli_argument_parsing_covers_all_required_modes() {
++        assert_eq!(parse_cli_args(["--service"]), Ok(HostCliCommand::Service));
++        assert_eq!(parse_cli_args(["--server"]), Ok(HostCliCommand::Server));
++        assert_eq!(parse_cli_args(["--tray"]), Ok(HostCliCommand::Tray));
++        assert_eq!(
++            parse_cli_args(["--set-password"]),
++            Ok(HostCliCommand::SetPassword { from_stdin: false })
++        );
++        assert_eq!(
++            parse_cli_args(["--set-password", "--password-stdin"]),
++            Ok(HostCliCommand::SetPassword { from_stdin: true })
++        );
++        assert_eq!(
++            parse_cli_args(["--show-status"]),
++            Ok(HostCliCommand::ShowStatus { json: false })
++        );
++        assert_eq!(
++            parse_cli_args(["--show-status", "--json"]),
++            Ok(HostCliCommand::ShowStatus { json: true })
++        );
++        assert_eq!(
++            parse_cli_args(["--check-config"]),
++            Ok(HostCliCommand::CheckConfig)
++        );
++        assert!(parse_cli_args([] as [&str; 0]).is_err());
++        assert!(parse_cli_args(["--unknown"]).is_err());
++        assert!(parse_cli_args(["--set-password", "--bogus"]).is_err());
++    }
++
++    #[test]
++    fn show_status_and_check_config_never_leak_password_or_hash() {
++        let secret_pass = "SuperSecret-P@ssw0rd-9911";
++        let hash = mini_config::hash_password(secret_pass).unwrap();
++        let mut cfg = MiniConfig::default();
++        cfg.network.listen_addr = "10.0.6.2".parse().unwrap();
++        cfg.network.port = 21118;
++        cfg.network.allowed_ips = vec!["10.0.6.1/32".to_owned()];
++        cfg.auth.permanent_password_hash = hash.clone();
++
++        let offline = StatusReport::from_offline_config(&cfg, "/etc/rustdesk-mini/config.toml".to_owned());
++        let text = format_status_report(&offline, false);
++        let json = format_status_report(&offline, true);
++        let check = format_check_config_ok(&cfg, std::path::Path::new("/etc/rustdesk-mini/config.toml"));
++
++        for output in [&text, &json, &check] {
++            assert!(!output.contains(secret_pass), "plaintext password leaked!");
++            assert!(!output.contains(&hash), "password hash leaked!");
++            assert!(!output.contains("pbkdf2-sha256"), "hash prefix leaked!");
++            assert!(output.contains("10.0.6.2"));
++            assert!(output.contains("21118"));
++        }
++    }
++
++    #[test]
++    fn set_password_rejects_non_admin_empty_and_mismatch() {
++        let mut out = Vec::new();
++        let err = execute_set_password(true, false, &b"StrongPass#2026\n"[..], &mut out)
++            .unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
++
++        let err = execute_set_password(true, true, &b"   \n"[..], &mut out).unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
++
++        let err = execute_set_password(false, true, &b"first\nsecond\n"[..], &mut out)
++            .unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
++    }
++
++    #[test]
++    fn set_password_and_check_config_acl_isolated() {
++        if std::env::var_os("RUSTDESK_MINI_TEST_CHILD").is_some() {
++            let mut out = Vec::new();
++            execute_set_password(true, true, &b"StrongPass#2026\n"[..], &mut out).unwrap();
++            let cfg_file = mini_config::config_path();
++            let raw = fs::read_to_string(&cfg_file).unwrap();
++            assert!(!raw.contains("StrongPass#2026"));
++            assert!(raw.contains("pbkdf2-sha256$"));
++
++            #[cfg(unix)]
++            {
++                use std::os::unix::fs::PermissionsExt;
++                let dir = cfg_file.parent().unwrap();
++                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
++                fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
++                assert!(mini_config::check_config_and_acl().is_ok());
++
++                // Unsafe world-readable config must be rejected by --check-config.
++                fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o644)).unwrap();
++                assert!(mini_config::check_config_and_acl().is_err());
++            }
++            return;
++        }
++
++        let dir = std::env::temp_dir().join(format!(
++            "mini-host-cli-test-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default()
++                .as_nanos()
++        ));
++        fs::create_dir_all(&dir).unwrap();
++        let cfg_file = dir.join("config.toml");
++
++        let status = std::process::Command::new(std::env::current_exe().unwrap())
++            .args([
++                "--exact",
++                "mini_host::tests::set_password_and_check_config_acl_isolated",
++                "--nocapture",
++            ])
++            .env("RUSTDESK_MINI_TEST_CHILD", "1")
++            .env("RUSTDESK_MINI_CONFIG", &cfg_file)
++            .status()
++            .unwrap();
++        let _ = fs::remove_dir_all(&dir);
++        assert!(status.success(), "isolated child test failed");
++    }
++}
+diff --git a/src/mini_ipc.rs b/src/mini_ipc.rs
+new file mode 100644
+index 0000000..039b0fe
+--- /dev/null
++++ b/src/mini_ipc.rs
+@@ -0,0 +1,994 @@
++//! Minimal local-only IPC boundary for `rustdesk-mini-host`.
++//!
++//! Strictly enforces a two-command allowlist:
++//! - `GetStatus`: read-only host & active connection status (never exposes passwords/hashes)
++//! - `DisconnectActiveSession`: immediately cancels active remote TCP session(s)
++//!
++//! Any administrative, configuration-mutating, service-stopping, or unknown command
++//! is explicitly rejected with `PermissionDenied` or `UnsupportedCommand`.
++
++use crate::mini_config::MiniConfig;
++use hbb_common::tokio;
++use serde::{Deserialize, Serialize};
++use std::{
++    collections::HashMap,
++    io,
++    sync::{
++        atomic::{AtomicBool, AtomicU64, Ordering},
++        Arc, Mutex, OnceLock,
++    },
++};
++
++pub const MAX_IPC_LINE_BYTES: usize = 4096;
++
++#[cfg(windows)]
++pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\rustdesk-mini-ipc";
++
++/// SDDL for `\\.\pipe\rustdesk-mini-ipc`:
++/// - `SY` (LocalSystem): Generic All (`GA`)
++/// - `BA` (Builtin Administrators): Generic All (`GA`)
++/// - `IU` (Local Interactive Users only — excludes network logons):
++///   `FILE_GENERIC_READ (0x00120089) | FILE_WRITE_DATA (0x00000002)` = `0x0012008b`
++///   (read/write data only, NO `FILE_CREATE_PIPE_INSTANCE`, NO `WRITE_DAC`, NO `WRITE_OWNER`).
++#[cfg(windows)]
++pub const WINDOWS_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012008b;;;IU)";
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum HostState {
++    Idle,
++    Connected,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct HostStatus {
++    pub state: HostState,
++    pub active_peer_ip: Option<String>,
++    pub active_connections: usize,
++    pub listen_addr: String,
++    pub port: u16,
++    pub allowed_ips: Vec<String>,
++    pub max_connections: usize,
++    pub allow_disconnect: bool,
++}
++
++impl Default for HostStatus {
++    fn default() -> Self {
++        Self {
++            state: HostState::Idle,
++            active_peer_ip: None,
++            active_connections: 0,
++            listen_addr: "127.0.0.1".to_owned(),
++            port: 21118,
++            allowed_ips: Vec::new(),
++            max_connections: 1,
++            allow_disconnect: true,
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case")]
++pub enum IpcResponse {
++    Status { status: HostStatus },
++    Disconnected { disconnected: usize },
++    Error { code: String, message: String },
++}
++
++#[derive(Debug, Clone)]
++struct NetworkSnapshot {
++    listen_addr: String,
++    port: u16,
++    allowed_ips: Vec<String>,
++    max_connections: usize,
++    allow_disconnect: bool,
++}
++
++impl Default for NetworkSnapshot {
++    fn default() -> Self {
++        Self {
++            listen_addr: "127.0.0.1".to_owned(),
++            port: 21118,
++            allowed_ips: Vec::new(),
++            max_connections: 1,
++            allow_disconnect: true,
++        }
++    }
++}
++
++struct ActiveSession {
++    peer_ip: String,
++    cancelled: Arc<AtomicBool>,
++    notify: Arc<tokio::sync::Notify>,
++}
++
++/// Thread-safe tracker of currently active remote TCP sessions and non-secret host metadata.
++pub struct HostSessionTracker {
++    next_id: AtomicU64,
++    network: Mutex<NetworkSnapshot>,
++    sessions: Mutex<HashMap<u64, ActiveSession>>,
++}
++
++impl Default for HostSessionTracker {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl HostSessionTracker {
++    pub fn new() -> Self {
++        Self {
++            next_id: AtomicU64::new(1),
++            network: Mutex::new(NetworkSnapshot::default()),
++            sessions: Mutex::new(HashMap::new()),
++        }
++    }
++
++    pub fn set_network_info(&self, cfg: &MiniConfig) {
++        let mut guard = self.network.lock().unwrap();
++        guard.listen_addr = cfg.network.listen_addr.to_string();
++        guard.port = cfg.network.port;
++        guard.allowed_ips = cfg.network.allowed_ips.clone();
++        guard.max_connections = cfg.network.max_connections;
++        guard.allow_disconnect = cfg.tray.allow_disconnect;
++    }
++
++    pub fn register_session(self: &Arc<Self>, peer_ip: String) -> SessionGuard {
++        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
++        let cancelled = Arc::new(AtomicBool::new(false));
++        let notify = Arc::new(tokio::sync::Notify::new());
++        {
++            let mut guard = self.sessions.lock().unwrap();
++            guard.insert(
++                id,
++                ActiveSession {
++                    peer_ip,
++                    cancelled: cancelled.clone(),
++                    notify: notify.clone(),
++                },
++            );
++        }
++        SessionGuard {
++            id,
++            tracker: Arc::clone(self),
++            cancelled,
++            notify,
++        }
++    }
++
++    pub fn disconnect_all(&self) -> usize {
++        let drained: Vec<ActiveSession> = {
++            let mut guard = self.sessions.lock().unwrap();
++            guard.drain().map(|(_, s)| s).collect()
++        };
++        let count = drained.len();
++        for session in drained {
++            session.cancelled.store(true, Ordering::Release);
++            session.notify.notify_waiters();
++        }
++        count
++    }
++
++    pub fn allow_disconnect(&self) -> bool {
++        self.network.lock().unwrap().allow_disconnect
++    }
++
++    pub fn snapshot(&self) -> HostStatus {
++        let net = self.network.lock().unwrap().clone();
++        let sessions = self.sessions.lock().unwrap();
++        let active_connections = sessions.len();
++        let active_peer_ip = sessions
++            .iter()
++            .max_by_key(|(id, _)| *id)
++            .map(|(_, s)| s.peer_ip.clone());
++        let state = if active_connections > 0 {
++            HostState::Connected
++        } else {
++            HostState::Idle
++        };
++        HostStatus {
++            state,
++            active_peer_ip,
++            active_connections,
++            listen_addr: net.listen_addr,
++            port: net.port,
++            allowed_ips: net.allowed_ips,
++            max_connections: net.max_connections,
++            allow_disconnect: net.allow_disconnect,
++        }
++    }
++}
++
++/// RAII guard for a registered remote TCP session.
++/// Unregisters the session automatically on drop and exposes an async cancellation future.
++pub struct SessionGuard {
++    id: u64,
++    tracker: Arc<HostSessionTracker>,
++    cancelled: Arc<AtomicBool>,
++    notify: Arc<tokio::sync::Notify>,
++}
++
++impl SessionGuard {
++    pub fn is_cancelled(&self) -> bool {
++        self.cancelled.load(Ordering::Acquire)
++    }
++
++    pub async fn cancelled(&self) {
++        let notified = self.notify.notified();
++        if self.cancelled.load(Ordering::Acquire) {
++            return;
++        }
++        notified.await;
++    }
++}
++
++impl Drop for SessionGuard {
++    fn drop(&mut self) {
++        if let Ok(mut guard) = self.tracker.sessions.lock() {
++            guard.remove(&self.id);
++        }
++    }
++}
++
++pub fn global_tracker() -> Arc<HostSessionTracker> {
++    static TRACKER: OnceLock<Arc<HostSessionTracker>> = OnceLock::new();
++    Arc::clone(TRACKER.get_or_init(|| Arc::new(HostSessionTracker::new())))
++}
++
++fn is_forbidden_admin_command(cmd: &str) -> bool {
++    let normalized: String = cmd
++        .chars()
++        .filter(|c| *c != '_' && *c != '-' && !c.is_whitespace())
++        .map(|c| c.to_ascii_lowercase())
++        .collect();
++    matches!(
++        normalized.as_str(),
++        "stopservice"
++            | "exitservice"
++            | "shutdown"
++            | "shutdownservice"
++            | "restartservice"
++            | "quit"
++            | "exit"
++            | "setconfig"
++            | "updateconfig"
++            | "writeconfig"
++            | "reloadconfig"
++            | "setpassword"
++            | "changepassword"
++            | "setallowedips"
++            | "setwhitelist"
++            | "setport"
++            | "setlistenaddr"
++            | "getpassword"
++            | "getpasswordhash"
++            | "getconfig"
++    )
++}
++
++/// Strictly validates and dispatches a single newline-delimited JSON IPC request.
++pub fn dispatch_request_line(raw: &str, tracker: &HostSessionTracker) -> IpcResponse {
++    if raw.len() > MAX_IPC_LINE_BYTES {
++        return IpcResponse::Error {
++            code: "InvalidRequest".to_owned(),
++            message: "IPC request exceeds maximum length".to_owned(),
++        };
++    }
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        return IpcResponse::Error {
++            code: "InvalidRequest".to_owned(),
++            message: "Empty IPC request".to_owned(),
++        };
++    }
++    let value: serde_json::Value = match serde_json::from_str(trimmed) {
++        Ok(v) => v,
++        Err(_) => {
++            return IpcResponse::Error {
++                code: "InvalidRequest".to_owned(),
++                message: "Malformed JSON IPC request".to_owned(),
++            };
++        }
++    };
++    let Some(obj) = value.as_object() else {
++        return IpcResponse::Error {
++            code: "InvalidRequest".to_owned(),
++            message: "IPC request must be a JSON object".to_owned(),
++        };
++    };
++    let Some(cmd) = obj.get("cmd").and_then(|v| v.as_str()) else {
++        return IpcResponse::Error {
++            code: "InvalidRequest".to_owned(),
++            message: "Missing string field 'cmd'".to_owned(),
++        };
++    };
++
++    match cmd {
++        "GetStatus" => IpcResponse::Status {
++            status: tracker.snapshot(),
++        },
++        "DisconnectActiveSession" => {
++            if !tracker.allow_disconnect() {
++                return IpcResponse::Error {
++                    code: "PermissionDenied".to_owned(),
++                    message: "Disconnect is disabled by host configuration".to_owned(),
++                };
++            }
++            let disconnected = tracker.disconnect_all();
++            IpcResponse::Disconnected { disconnected }
++        }
++        other if is_forbidden_admin_command(other) => IpcResponse::Error {
++            code: "PermissionDenied".to_owned(),
++            message: format!("Command '{other}' is forbidden over local IPC"),
++        },
++        other => IpcResponse::Error {
++            code: "UnsupportedCommand".to_owned(),
++            message: format!("Command '{other}' is not allowed"),
++        },
++    }
++}
++
++pub fn encode_response(resp: &IpcResponse) -> String {
++    let mut s = serde_json::to_string(resp).unwrap_or_else(|_| {
++        r#"{"kind":"error","code":"InternalError","message":"Failed to encode response"}"#
++            .to_owned()
++    });
++    s.push('\n');
++    s
++}
++
++#[cfg(unix)]
++pub mod unix_transport {
++    use super::*;
++    use std::io::{BufRead, BufReader, Write};
++    use std::os::unix::fs::PermissionsExt;
++    use std::os::unix::net::UnixStream as StdUnixStream;
++    use std::path::{Path, PathBuf};
++    use std::time::Duration;
++    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
++    use tokio::net::UnixListener;
++
++    pub fn default_socket_path() -> PathBuf {
++        if let Some(p) = std::env::var_os("RUSTDESK_MINI_IPC_PATH") {
++            return PathBuf::from(p);
++        }
++        let run_dir = PathBuf::from("/run/rustdesk-mini");
++        if run_dir.is_dir() {
++            return run_dir.join("ipc.sock");
++        }
++        std::env::temp_dir().join("rustdesk-mini-ipc.sock")
++    }
++
++    pub async fn serve_unix(
++        path: PathBuf,
++        tracker: Arc<HostSessionTracker>,
++        shutdown: Arc<tokio::sync::Notify>,
++    ) -> io::Result<()> {
++        if let Some(parent) = path.parent() {
++            let _ = std::fs::create_dir_all(parent);
++        }
++        if path.exists() {
++            let _ = std::fs::remove_file(&path);
++        }
++        let listener = UnixListener::bind(&path)?;
++        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
++
++        let result = loop {
++            tokio::select! {
++                _ = shutdown.notified() => break Ok(()),
++                accepted = listener.accept() => {
++                    match accepted {
++                        Ok((stream, _)) => {
++                            let tracker = Arc::clone(&tracker);
++                            tokio::spawn(async move {
++                                let (read_half, mut write_half) = stream.into_split();
++                                let mut reader = TokioBufReader::new(read_half);
++                                let mut buf = Vec::new();
++                                let mut limited = tokio::io::AsyncReadExt::take(
++                                    &mut reader,
++                                    (MAX_IPC_LINE_BYTES + 2) as u64,
++                                );
++                                if limited.read_until(b'\n', &mut buf).await.is_ok() && !buf.is_empty() {
++                                    let raw = String::from_utf8_lossy(&buf);
++                                    let resp = dispatch_request_line(&raw, &tracker);
++                                    let out = encode_response(&resp);
++                                    let _ = write_half.write_all(out.as_bytes()).await;
++                                    let _ = write_half.flush().await;
++                                }
++                            });
++                        }
++                        Err(err) => {
++                            hbb_common::log::warn!("mini_ipc unix accept error: {err}");
++                        }
++                    }
++                }
++            }
++        };
++        let _ = std::fs::remove_file(&path);
++        result
++    }
++
++    pub fn send_request_unix(path: &Path, req_json: &str) -> io::Result<IpcResponse> {
++        let mut stream = StdUnixStream::connect(path)?;
++        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
++        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
++        let mut payload = req_json.trim_end_matches(['\r', '\n']).to_owned();
++        payload.push('\n');
++        stream.write_all(payload.as_bytes())?;
++        stream.flush()?;
++        let mut reader = BufReader::new(stream);
++        let mut line = String::new();
++        reader.read_line(&mut line)?;
++        if line.is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "Empty response from mini_ipc server",
++            ));
++        }
++        serde_json::from_str(&line)
++            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
++    }
++}
++
++#[cfg(windows)]
++pub mod windows_transport {
++    use super::*;
++    use std::ffi::OsStr;
++    use std::os::windows::ffi::OsStrExt;
++    use std::ptr::null_mut;
++    use winapi::shared::minwindef::{BOOL, DWORD, FALSE, LPCVOID, LPVOID};
++    use winapi::shared::sddl::{
++        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
++    };
++    use winapi::shared::winerror::{ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED};
++    use winapi::um::errhandlingapi::GetLastError;
++    use winapi::um::fileapi::{CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING};
++    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
++    use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
++    use winapi::um::namedpipeapi::{
++        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
++    };
++    use winapi::um::winbase::{
++        LocalFree, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
++        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, SECURITY_IDENTIFICATION,
++        SECURITY_SQOS_PRESENT,
++    };
++    use winapi::um::winnt::{GENERIC_READ, GENERIC_WRITE, HANDLE, PSECURITY_DESCRIPTOR};
++
++    pub fn default_pipe_name() -> String {
++        std::env::var("RUSTDESK_MINI_IPC_PIPE").unwrap_or_else(|_| WINDOWS_PIPE_NAME.to_owned())
++    }
++
++    fn to_wide(s: &str) -> Vec<u16> {
++        OsStr::new(s).encode_wide().chain(Some(0)).collect()
++    }
++
++    struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
++
++    impl Drop for OwnedSecurityDescriptor {
++        fn drop(&mut self) {
++            if !self.0.is_null() {
++                unsafe {
++                    LocalFree(self.0 as _);
++                }
++            }
++        }
++    }
++
++    fn build_pipe_security_descriptor() -> io::Result<OwnedSecurityDescriptor> {
++        let sddl_w = to_wide(WINDOWS_PIPE_SDDL);
++        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
++        let ok: BOOL = unsafe {
++            ConvertStringSecurityDescriptorToSecurityDescriptorW(
++                sddl_w.as_ptr(),
++                SDDL_REVISION_1 as DWORD,
++                &mut sd,
++                null_mut(),
++            )
++        };
++        if ok == FALSE || sd.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(OwnedSecurityDescriptor(sd))
++    }
++
++    fn handle_pipe_client(handle: HANDLE, tracker: &HostSessionTracker) {
++        let mut buf = vec![0u8; MAX_IPC_LINE_BYTES + 2];
++        let mut total = 0usize;
++        while total < buf.len() {
++            let mut read: DWORD = 0;
++            let ok = unsafe {
++                ReadFile(
++                    handle,
++                    buf[total..].as_mut_ptr() as LPVOID,
++                    (buf.len() - total) as DWORD,
++                    &mut read,
++                    null_mut(),
++                )
++            };
++            if ok == FALSE {
++                let err = unsafe { GetLastError() };
++                if err != ERROR_MORE_DATA {
++                    break;
++                }
++            }
++            if read == 0 {
++                break;
++            }
++            total += read as usize;
++            if buf[..total].contains(&b'\n') {
++                break;
++            }
++        }
++        if total > 0 {
++            let raw = String::from_utf8_lossy(&buf[..total]);
++            let resp = dispatch_request_line(&raw, tracker);
++            let out = encode_response(&resp);
++            let mut written: DWORD = 0;
++            unsafe {
++                WriteFile(
++                    handle,
++                    out.as_ptr() as LPCVOID,
++                    out.len() as DWORD,
++                    &mut written,
++                    null_mut(),
++                );
++                FlushFileBuffers(handle);
++            }
++        }
++        unsafe {
++            DisconnectNamedPipe(handle);
++            CloseHandle(handle);
++        }
++    }
++
++    pub fn serve_windows_blocking(
++        pipe_name: String,
++        tracker: Arc<HostSessionTracker>,
++        shutdown: Arc<AtomicBool>,
++    ) -> io::Result<()> {
++        let pipe_w = to_wide(&pipe_name);
++        while !shutdown.load(Ordering::Acquire) {
++            let sd = build_pipe_security_descriptor()?;
++            let mut sa = SECURITY_ATTRIBUTES {
++                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
++                lpSecurityDescriptor: sd.0,
++                bInheritHandle: FALSE,
++            };
++            let handle = unsafe {
++                CreateNamedPipeW(
++                    pipe_w.as_ptr(),
++                    PIPE_ACCESS_DUPLEX,
++                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
++                    PIPE_UNLIMITED_INSTANCES,
++                    4096,
++                    4096,
++                    2000,
++                    &mut sa,
++                )
++            };
++            drop(sd);
++            if handle == INVALID_HANDLE_VALUE {
++                return Err(io::Error::last_os_error());
++            }
++
++            let connected = unsafe { ConnectNamedPipe(handle, null_mut()) };
++            if connected == FALSE {
++                let err = unsafe { GetLastError() };
++                if err != ERROR_PIPE_CONNECTED {
++                    unsafe {
++                        CloseHandle(handle);
++                    }
++                    if shutdown.load(Ordering::Acquire) {
++                        break;
++                    }
++                    std::thread::sleep(std::time::Duration::from_millis(50));
++                    continue;
++                }
++            }
++            if shutdown.load(Ordering::Acquire) {
++                unsafe {
++                    DisconnectNamedPipe(handle);
++                    CloseHandle(handle);
++                }
++                break;
++            }
++            handle_pipe_client(handle, &tracker);
++        }
++        Ok(())
++    }
++
++    pub fn send_request_windows(pipe_name: &str, req_json: &str) -> io::Result<IpcResponse> {
++        let pipe_w = to_wide(pipe_name);
++        let mut handle = INVALID_HANDLE_VALUE;
++        for _ in 0..20 {
++            handle = unsafe {
++                CreateFileW(
++                    pipe_w.as_ptr(),
++                    GENERIC_READ | GENERIC_WRITE,
++                    0,
++                    null_mut(),
++                    OPEN_EXISTING,
++                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
++                    null_mut(),
++                )
++            };
++            if handle != INVALID_HANDLE_VALUE {
++                break;
++            }
++            let err = unsafe { GetLastError() };
++            if err == ERROR_PIPE_BUSY {
++                unsafe {
++                    WaitNamedPipeW(pipe_w.as_ptr(), 150);
++                }
++                continue;
++            }
++            return Err(io::Error::from_raw_os_error(err as i32));
++        }
++        if handle == INVALID_HANDLE_VALUE {
++            return Err(io::Error::new(
++                io::ErrorKind::TimedOut,
++                "Timed out connecting to mini IPC named pipe",
++            ));
++        }
++
++        let mut payload = req_json.trim_end_matches(['\r', '\n']).to_owned();
++        payload.push('\n');
++        let mut written: DWORD = 0;
++        let write_ok = unsafe {
++            WriteFile(
++                handle,
++                payload.as_ptr() as LPCVOID,
++                payload.len() as DWORD,
++                &mut written,
++                null_mut(),
++            )
++        };
++        if write_ok == FALSE {
++            let err = io::Error::last_os_error();
++            unsafe {
++                CloseHandle(handle);
++            }
++            return Err(err);
++        }
++
++        let mut buf = vec![0u8; MAX_IPC_LINE_BYTES + 2];
++        let mut total = 0usize;
++        while total < buf.len() {
++            let mut read: DWORD = 0;
++            let ok = unsafe {
++                ReadFile(
++                    handle,
++                    buf[total..].as_mut_ptr() as LPVOID,
++                    (buf.len() - total) as DWORD,
++                    &mut read,
++                    null_mut(),
++                )
++            };
++            if ok == FALSE {
++                let err = unsafe { GetLastError() };
++                if err != ERROR_MORE_DATA {
++                    break;
++                }
++            }
++            if read == 0 {
++                break;
++            }
++            total += read as usize;
++            if buf[..total].contains(&b'\n') {
++                break;
++            }
++        }
++        unsafe {
++            CloseHandle(handle);
++        }
++        if total == 0 {
++            return Err(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "Empty response from mini IPC named pipe",
++            ));
++        }
++        let line = String::from_utf8_lossy(&buf[..total]);
++        serde_json::from_str(line.trim())
++            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
++    }
++}
++
++/// Starts the platform-native local IPC server in the background.
++pub fn spawn_ipc_server(tracker: Arc<HostSessionTracker>) {
++    #[cfg(windows)]
++    {
++        let pipe_name = windows_transport::default_pipe_name();
++        let shutdown = Arc::new(AtomicBool::new(false));
++        std::thread::Builder::new()
++            .name("mini-ipc-server".to_owned())
++            .spawn(move || {
++                if let Err(err) =
++                    windows_transport::serve_windows_blocking(pipe_name, tracker, shutdown)
++                {
++                    hbb_common::log::error!("mini_ipc named pipe server failed: {err}");
++                }
++            })
++            .ok();
++    }
++    #[cfg(unix)]
++    {
++        let path = unix_transport::default_socket_path();
++        let shutdown = Arc::new(tokio::sync::Notify::new());
++        tokio::spawn(async move {
++            if let Err(err) = unix_transport::serve_unix(path, tracker, shutdown).await {
++                hbb_common::log::error!("mini_ipc unix socket server failed: {err}");
++            }
++        });
++    }
++}
++
++pub fn send_raw_command(req_json: &str) -> io::Result<IpcResponse> {
++    #[cfg(windows)]
++    {
++        let pipe = windows_transport::default_pipe_name();
++        windows_transport::send_request_windows(&pipe, req_json)
++    }
++    #[cfg(unix)]
++    {
++        let path = unix_transport::default_socket_path();
++        unix_transport::send_request_unix(&path, req_json)
++    }
++}
++
++pub fn query_status() -> io::Result<HostStatus> {
++    match send_raw_command(r#"{"cmd":"GetStatus"}"#)? {
++        IpcResponse::Status { status } => Ok(status),
++        IpcResponse::Error { code, message } => Err(io::Error::new(
++            io::ErrorKind::Other,
++            format!("{code}: {message}"),
++        )),
++        other => Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!("Unexpected IPC response to GetStatus: {other:?}"),
++        )),
++    }
++}
++
++pub fn disconnect_active_session() -> io::Result<usize> {
++    match send_raw_command(r#"{"cmd":"DisconnectActiveSession"}"#)? {
++        IpcResponse::Disconnected { disconnected } => Ok(disconnected),
++        IpcResponse::Error { code, message } => Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            format!("{code}: {message}"),
++        )),
++        other => Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!("Unexpected IPC response to DisconnectActiveSession: {other:?}"),
++        )),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn allowlist_rejects_stop_service_and_config_mutations() {
++        let tracker = Arc::new(HostSessionTracker::new());
++        let _guard = tracker.register_session("10.0.6.1".to_owned());
++
++        for forbidden in [
++            "StopService",
++            "stop_service",
++            "ExitService",
++            "Shutdown",
++            "SetConfig",
++            "UpdateConfig",
++            "SetPassword",
++            "SetAllowedIps",
++            "SetPort",
++            "GetPasswordHash",
++            "ReloadConfig",
++        ] {
++            let req = format!(r#"{{"cmd":"{forbidden}"}}"#);
++            let resp = dispatch_request_line(&req, &tracker);
++            match resp {
++                IpcResponse::Error { code, .. } => assert_eq!(
++                    code, "PermissionDenied",
++                    "expected PermissionDenied for {forbidden}"
++                ),
++                other => panic!("expected Error for {forbidden}, got {other:?}"),
++            }
++        }
++
++        let unknown = dispatch_request_line(r#"{"cmd":"RunArbitraryShell"}"#, &tracker);
++        assert!(matches!(
++            unknown,
++            IpcResponse::Error { ref code, .. } if code == "UnsupportedCommand"
++        ));
++
++        let malformed = dispatch_request_line("not-json", &tracker);
++        assert!(matches!(
++            malformed,
++            IpcResponse::Error { ref code, .. } if code == "InvalidRequest"
++        ));
++
++        let oversized = "x".repeat(MAX_IPC_LINE_BYTES + 10);
++        let too_big = dispatch_request_line(&oversized, &tracker);
++        assert!(matches!(
++            too_big,
++            IpcResponse::Error { ref code, .. } if code == "InvalidRequest"
++        ));
++
++        // Forbidden commands must NEVER disconnect the active session.
++        let status = tracker.snapshot();
++        assert_eq!(status.state, HostState::Connected);
++        assert_eq!(status.active_peer_ip.as_deref(), Some("10.0.6.1"));
++        assert_eq!(status.active_connections, 1);
++    }
++
++    #[test]
++    fn disconnect_respects_allow_disconnect_config() {
++        let tracker = Arc::new(HostSessionTracker::new());
++        let mut cfg = MiniConfig::default();
++        cfg.tray.allow_disconnect = false;
++        tracker.set_network_info(&cfg);
++        let guard = tracker.register_session("10.0.6.9".to_owned());
++
++        let resp = dispatch_request_line(r#"{"cmd":"DisconnectActiveSession"}"#, &tracker);
++        assert!(matches!(
++            resp,
++            IpcResponse::Error { ref code, .. } if code == "PermissionDenied"
++        ));
++        assert!(!guard.is_cancelled());
++        assert_eq!(tracker.snapshot().state, HostState::Connected);
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn unix_ipc_end_to_end_disconnects_live_tcp_session() {
++        use tokio::io::AsyncReadExt;
++        use tokio::net::{TcpListener, TcpStream};
++
++        let tracker = Arc::new(HostSessionTracker::new());
++        let mut cfg = MiniConfig::default();
++        cfg.network.listen_addr = "127.0.0.1".parse().unwrap();
++        cfg.network.port = 21118;
++        cfg.network.allowed_ips = vec!["127.0.0.1/32".to_owned()];
++        tracker.set_network_info(&cfg);
++
++        let sock_path = std::env::temp_dir().join(format!(
++            "rustdesk-mini-ipc-test-{}-{}.sock",
++            std::process::id(),
++            tracker.next_id.load(Ordering::Relaxed)
++        ));
++        let shutdown = Arc::new(tokio::sync::Notify::new());
++        let srv_tracker = Arc::clone(&tracker);
++        let srv_path = sock_path.clone();
++        let srv_shutdown = Arc::clone(&shutdown);
++        let ipc_task = tokio::spawn(async move {
++            unix_transport::serve_unix(srv_path, srv_tracker, srv_shutdown)
++                .await
++                .unwrap();
++        });
++
++        // Wait briefly for socket bind.
++        for _ in 0..40 {
++            if sock_path.exists() {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
++        }
++        assert!(sock_path.exists(), "unix ipc socket was not created");
++
++        // 1. Initially Idle
++        let p = sock_path.clone();
++        let initial = tokio::task::spawn_blocking(move || {
++            unix_transport::send_request_unix(&p, r#"{"cmd":"GetStatus"}"#)
++        })
++        .await
++        .unwrap()
++        .unwrap();
++        match initial {
++            IpcResponse::Status { status } => {
++                assert_eq!(status.state, HostState::Idle);
++                assert_eq!(status.active_peer_ip, None);
++                assert_eq!(status.active_connections, 0);
++            }
++            other => panic!("unexpected status: {other:?}"),
++        }
++
++        // 2. Start a real TCP listener + client simulating start_direct_server()
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let bind_addr = listener.local_addr().unwrap();
++        let tcp_tracker = Arc::clone(&tracker);
++        let accept_task = tokio::spawn(async move {
++            let (mut server_stream, peer_addr) = listener.accept().await.unwrap();
++            let guard = tcp_tracker.register_session(peer_addr.ip().to_string());
++            let mut buf = [0u8; 64];
++            tokio::select! {
++                _ = server_stream.read(&mut buf) => {}
++                _ = guard.cancelled() => {
++                    drop(server_stream);
++                }
++            }
++        });
++
++        let mut client_stream = TcpStream::connect(bind_addr).await.unwrap();
++        // Wait for session registration
++        for _ in 0..40 {
++            if tracker.snapshot().state == HostState::Connected {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
++        }
++
++        // 3. Query GetStatus -> Connected with 127.0.0.1
++        let p = sock_path.clone();
++        let connected = tokio::task::spawn_blocking(move || {
++            unix_transport::send_request_unix(&p, r#"{"cmd":"GetStatus"}"#)
++        })
++        .await
++        .unwrap()
++        .unwrap();
++        match connected {
++            IpcResponse::Status { status } => {
++                assert_eq!(status.state, HostState::Connected);
++                assert_eq!(status.active_peer_ip.as_deref(), Some("127.0.0.1"));
++                assert_eq!(status.active_connections, 1);
++            }
++            other => panic!("unexpected connected status: {other:?}"),
++        }
++
++        // 4. Send forbidden StopService -> PermissionDenied, session stays connected
++        let p = sock_path.clone();
++        let denied = tokio::task::spawn_blocking(move || {
++            unix_transport::send_request_unix(&p, r#"{"cmd":"StopService"}"#)
++        })
++        .await
++        .unwrap()
++        .unwrap();
++        assert!(matches!(
++            denied,
++            IpcResponse::Error { ref code, .. } if code == "PermissionDenied"
++        ));
++        assert_eq!(tracker.snapshot().state, HostState::Connected);
++
++        // 5. Send DisconnectActiveSession -> TCP peer receives EOF and status becomes Idle
++        let p = sock_path.clone();
++        let disc = tokio::task::spawn_blocking(move || {
++            unix_transport::send_request_unix(&p, r#"{"cmd":"DisconnectActiveSession"}"#)
++        })
++        .await
++        .unwrap()
++        .unwrap();
++        assert_eq!(disc, IpcResponse::Disconnected { disconnected: 1 });
++
++        let mut probe = [0u8; 8];
++        let n = tokio::time::timeout(
++            std::time::Duration::from_secs(2),
++            client_stream.read(&mut probe),
++        )
++        .await
++        .expect("TCP client should observe disconnect immediately")
++        .unwrap();
++        assert_eq!(n, 0, "expected TCP EOF after DisconnectActiveSession");
++
++        accept_task.await.unwrap();
++
++        let p = sock_path.clone();
++        let after = tokio::task::spawn_blocking(move || {
++            unix_transport::send_request_unix(&p, r#"{"cmd":"GetStatus"}"#)
++        })
++        .await
++        .unwrap()
++        .unwrap();
++        match after {
++            IpcResponse::Status { status } => {
++                assert_eq!(status.state, HostState::Idle);
++                assert_eq!(status.active_peer_ip, None);
++                assert_eq!(status.active_connections, 0);
++            }
++            other => panic!("unexpected idle status: {other:?}"),
++        }
++
++        shutdown.notify_one();
++        ipc_task.await.unwrap();
++    }
++}
+diff --git a/src/mini_tray.rs b/src/mini_tray.rs
+new file mode 100644
+index 0000000..6231ba2
+--- /dev/null
++++ b/src/mini_tray.rs
+@@ -0,0 +1,544 @@
++//! Minimal read-only Win32 system tray for `rustdesk-mini-host --tray`.
++//!
++//! Uses native `winapi` (`Shell_NotifyIconW` + hidden message window + popup menu)
++//! with zero Flutter / Sciter / tao dependencies.
++//!
++//! Strictly enforces `SCOPE.1.1.1`:
++//! - Displays read-only connection status (Idle gray icon vs Connected bright icon + peer IP)
++//! - Exposes ONLY ONE actionable command: `Disconnect Active Session`
++//! - Strictly FORBIDS quitting/stopping the service or modifying password/port/whitelist.
++
++use crate::mini_ipc::{HostState, HostStatus};
++use std::io;
++
++pub const IDM_STATUS_LABEL: u32 = 1001;
++pub const IDM_DISCONNECT: u32 = 1002;
++pub const MAX_WIN32_TOOLTIP_CHARS: usize = 127;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TrayIconKind {
++    Idle,
++    Connected,
++    Unavailable,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TrayMenuItem {
++    pub id: u32,
++    pub label: String,
++    pub enabled: bool,
++    pub is_separator: bool,
++}
++
++pub fn icon_kind_for_status(status: Option<&HostStatus>) -> TrayIconKind {
++    match status {
++        Some(s) if s.state == HostState::Connected => TrayIconKind::Connected,
++        Some(_) => TrayIconKind::Idle,
++        None => TrayIconKind::Unavailable,
++    }
++}
++
++pub fn format_tray_tooltip(status: Option<&HostStatus>) -> String {
++    let raw = match status {
++        Some(s) if s.state == HostState::Connected => {
++            let peer = s.active_peer_ip.as_deref().unwrap_or("unknown");
++            format!("RustDesk Mini Host - Connected ({peer})")
++        }
++        Some(s) => format!("RustDesk Mini Host - Idle ({}:{})", s.listen_addr, s.port),
++        None => "RustDesk Mini Host - Service unavailable".to_owned(),
++    };
++    raw.chars().take(MAX_WIN32_TOOLTIP_CHARS).collect()
++}
++
++/// Builds the strictly scoped context menu items:
++/// 1. Disabled read-only status header
++/// 2. Separator
++/// 3. Single actionable item: Disconnect Active Session (enabled only when connected & permitted)
++///
++/// Never includes Exit / Stop Service / Settings / Password / Whitelist items.
++pub fn build_tray_menu(status: Option<&HostStatus>) -> Vec<TrayMenuItem> {
++    let status_label = match status {
++        Some(s) if s.state == HostState::Connected => {
++            let peer = s.active_peer_ip.as_deref().unwrap_or("unknown");
++            format!("已接入: {peer}")
++        }
++        Some(s) => format!("空闲监听: {}:{}", s.listen_addr, s.port),
++        None => "状态: 服务未连接".to_owned(),
++    };
++    let can_disconnect = status
++        .map(|s| s.state == HostState::Connected && s.allow_disconnect)
++        .unwrap_or(false);
++
++    vec![
++        TrayMenuItem {
++            id: IDM_STATUS_LABEL,
++            label: status_label,
++            enabled: false,
++            is_separator: false,
++        },
++        TrayMenuItem {
++            id: 0,
++            label: String::new(),
++            enabled: false,
++            is_separator: true,
++        },
++        TrayMenuItem {
++            id: IDM_DISCONNECT,
++            label: "断开当前连接 (Disconnect)".to_owned(),
++            enabled: can_disconnect,
++            is_separator: false,
++        },
++    ]
++}
++
++#[cfg(not(windows))]
++pub fn run_tray() -> io::Result<()> {
++    Err(io::Error::new(
++        io::ErrorKind::Unsupported,
++        "Native Win32 system tray (--tray) is only supported on Windows",
++    ))
++}
++
++#[cfg(windows)]
++pub fn run_tray() -> io::Result<()> {
++    windows_impl::run()
++}
++
++#[cfg(windows)]
++mod windows_impl {
++    use super::*;
++    use crate::mini_ipc;
++    use std::ffi::OsStr;
++    use std::mem;
++    use std::os::windows::ffi::OsStrExt;
++    use std::ptr::null_mut;
++    use std::sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc, Mutex, OnceLock,
++    };
++    use std::time::Duration;
++    use winapi::shared::minwindef::{DWORD, FALSE, LOWORD, LPARAM, LRESULT, TRUE, UINT, WPARAM};
++    use winapi::shared::windef::{HICON, HWND, POINT};
++    use winapi::shared::winerror::ERROR_ALREADY_EXISTS;
++    use winapi::um::errhandlingapi::GetLastError;
++    use winapi::um::handleapi::CloseHandle;
++    use winapi::um::libloaderapi::GetModuleHandleW;
++    use winapi::um::shellapi::{
++        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
++        NOTIFYICONDATAW,
++    };
++    use winapi::um::synchapi::CreateMutexW;
++    use winapi::um::wingdi::{CreateBitmap, DeleteObject};
++    use winapi::um::winuser::{
++        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
++        DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
++        PostQuitMessage, RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
++        ICONINFO, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
++        TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
++        WM_ENDSESSION, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
++    };
++
++    const TRAY_MUTEX_NAME: &str = r"Local\RustDeskMiniHostTray";
++    const WINDOW_CLASS_NAME: &str = "RustDeskMiniHostTrayWindow";
++    const TRAY_UID: UINT = 1;
++    const WM_TRAY_CALLBACK: UINT = WM_USER + 1;
++    const WM_APP_STATUS_UPDATE: UINT = WM_APP + 1;
++
++    struct TrayRuntime {
++        status: Mutex<Option<HostStatus>>,
++        icon_idle: usize,
++        icon_connected: usize,
++        stop_flag: Arc<AtomicBool>,
++    }
++
++    static TRAY_STATE: OnceLock<TrayRuntime> = OnceLock::new();
++
++    fn to_wide(s: &str) -> Vec<u16> {
++        OsStr::new(s).encode_wide().chain(Some(0)).collect()
++    }
++
++    fn write_tip(dest: &mut [u16; 128], text: &str) {
++        dest.fill(0);
++        for (i, ch) in text.encode_utf16().take(127).enumerate() {
++            dest[i] = ch;
++        }
++    }
++
++    /// Programmatically builds a 16x16 solid circle `HICON` (zero external `.ico` file dependency).
++    fn create_circle_icon(r: u8, g: u8, b: u8) -> HICON {
++        const SIZE: usize = 16;
++        let mut bgra = [0u8; SIZE * SIZE * 4];
++        let mut mask = [0xFFu8; SIZE * 2]; // 16px wide => 2 bytes per row, 1 = transparent
++        let center = 7.5_f32;
++        for y in 0..SIZE {
++            for x in 0..SIZE {
++                let dx = x as f32 - center;
++                let dy = y as f32 - center;
++                let dist = (dx * dx + dy * dy).sqrt();
++                let idx = (y * SIZE + x) * 4;
++                if dist <= 6.2 {
++                    bgra[idx] = b;
++                    bgra[idx + 1] = g;
++                    bgra[idx + 2] = r;
++                    bgra[idx + 3] = 0xFF;
++                    let byte_idx = y * 2 + (x / 8);
++                    let bit = 7 - (x % 8);
++                    mask[byte_idx] &= !(1u8 << bit);
++                }
++            }
++        }
++        unsafe {
++            let hbm_color = CreateBitmap(SIZE as i32, SIZE as i32, 1, 32, bgra.as_ptr() as _);
++            let hbm_mask = CreateBitmap(SIZE as i32, SIZE as i32, 1, 1, mask.as_ptr() as _);
++            let mut ii = ICONINFO {
++                fIcon: TRUE,
++                xHotspot: 0,
++                yHotspot: 0,
++                hbmMask: hbm_mask,
++                hbmColor: hbm_color,
++            };
++            let hicon = CreateIconIndirect(&mut ii);
++            if !hbm_color.is_null() {
++                DeleteObject(hbm_color as _);
++            }
++            if !hbm_mask.is_null() {
++                DeleteObject(hbm_mask as _);
++            }
++            hicon
++        }
++    }
++
++    fn current_icon(rt: &TrayRuntime, status: Option<&HostStatus>) -> HICON {
++        match icon_kind_for_status(status) {
++            TrayIconKind::Connected => rt.icon_connected as HICON,
++            TrayIconKind::Idle | TrayIconKind::Unavailable => rt.icon_idle as HICON,
++        }
++    }
++
++    unsafe fn update_notify_icon(hwnd: HWND, action: DWORD) {
++        let Some(rt) = TRAY_STATE.get() else {
++            return;
++        };
++        let status = rt.status.lock().ok().and_then(|g| g.clone());
++        let tip = format_tray_tooltip(status.as_ref());
++        let mut nid: NOTIFYICONDATAW = mem::zeroed();
++        nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as DWORD;
++        nid.hWnd = hwnd;
++        nid.uID = TRAY_UID;
++        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
++        nid.uCallbackMessage = WM_TRAY_CALLBACK;
++        nid.hIcon = current_icon(rt, status.as_ref());
++        write_tip(&mut nid.szTip, &tip);
++        Shell_NotifyIconW(action, &mut nid);
++    }
++
++    unsafe fn show_context_menu(hwnd: HWND) {
++        let Some(rt) = TRAY_STATE.get() else {
++            return;
++        };
++        let status = rt.status.lock().ok().and_then(|g| g.clone());
++        let items = build_tray_menu(status.as_ref());
++
++        let menu = CreatePopupMenu();
++        if menu.is_null() {
++            return;
++        }
++        for item in &items {
++            if item.is_separator {
++                AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
++            } else {
++                let mut flags = MF_STRING;
++                if !item.enabled {
++                    flags |= MF_GRAYED | MF_DISABLED;
++                }
++                let label_w = to_wide(&item.label);
++                AppendMenuW(menu, flags, item.id as usize, label_w.as_ptr());
++            }
++        }
++        let mut pt: POINT = mem::zeroed();
++        GetCursorPos(&mut pt);
++        SetForegroundWindow(hwnd);
++        TrackPopupMenu(
++            menu,
++            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
++            pt.x,
++            pt.y,
++            0,
++            hwnd,
++            null_mut(),
++        );
++        DestroyMenu(menu);
++    }
++
++    unsafe extern "system" fn wnd_proc(
++        hwnd: HWND,
++        msg: UINT,
++        wparam: WPARAM,
++        lparam: LPARAM,
++    ) -> LRESULT {
++        match msg {
++            WM_APP_STATUS_UPDATE => {
++                update_notify_icon(hwnd, NIM_MODIFY);
++                0
++            }
++            WM_TRAY_CALLBACK => {
++                let event = lparam as UINT;
++                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
++                    show_context_menu(hwnd);
++                }
++                0
++            }
++            WM_COMMAND => {
++                let cmd_id = LOWORD(wparam as DWORD) as u32;
++                if cmd_id == IDM_DISCONNECT {
++                    let hwnd_val = hwnd as usize;
++                    std::thread::spawn(move || {
++                        let _ = mini_ipc::disconnect_active_session();
++                        if let Some(rt) = TRAY_STATE.get() {
++                            let latest = mini_ipc::query_status().ok();
++                            if let Ok(mut guard) = rt.status.lock() {
++                                *guard = latest;
++                            }
++                            unsafe {
++                                PostMessageW(hwnd_val as HWND, WM_APP_STATUS_UPDATE, 0, 0);
++                            }
++                        }
++                    });
++                }
++                0
++            }
++            WM_ENDSESSION => {
++                if wparam != 0 {
++                    if let Some(rt) = TRAY_STATE.get() {
++                        rt.stop_flag.store(true, Ordering::Release);
++                    }
++                    let mut nid: NOTIFYICONDATAW = mem::zeroed();
++                    nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as DWORD;
++                    nid.hWnd = hwnd;
++                    nid.uID = TRAY_UID;
++                    Shell_NotifyIconW(NIM_DELETE, &mut nid);
++                    PostQuitMessage(0);
++                }
++                0
++            }
++            WM_DESTROY => {
++                if let Some(rt) = TRAY_STATE.get() {
++                    rt.stop_flag.store(true, Ordering::Release);
++                }
++                let mut nid: NOTIFYICONDATAW = mem::zeroed();
++                nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as DWORD;
++                nid.hWnd = hwnd;
++                nid.uID = TRAY_UID;
++                Shell_NotifyIconW(NIM_DELETE, &mut nid);
++                PostQuitMessage(0);
++                0
++            }
++            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
++        }
++    }
++
++    pub fn run() -> io::Result<()> {
++        let mutex_w = to_wide(TRAY_MUTEX_NAME);
++        let mutex = unsafe { CreateMutexW(null_mut(), FALSE, mutex_w.as_ptr()) };
++        if mutex.is_null() {
++            return Err(io::Error::last_os_error());
++        }
++        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
++            unsafe {
++                CloseHandle(mutex);
++            }
++            return Ok(());
++        }
++
++        let icon_idle = create_circle_icon(140, 146, 156); // neutral gray
++        let icon_connected = create_circle_icon(34, 197, 94); // bright emerald green
++        let stop_flag = Arc::new(AtomicBool::new(false));
++        let _ = TRAY_STATE.set(TrayRuntime {
++            status: Mutex::new(mini_ipc::query_status().ok()),
++            icon_idle: icon_idle as usize,
++            icon_connected: icon_connected as usize,
++            stop_flag: Arc::clone(&stop_flag),
++        });
++
++        let hinstance = unsafe { GetModuleHandleW(null_mut()) };
++        let class_w = to_wide(WINDOW_CLASS_NAME);
++        let wc = WNDCLASSEXW {
++            cbSize: mem::size_of::<WNDCLASSEXW>() as UINT,
++            style: 0,
++            lpfnWndProc: Some(wnd_proc),
++            cbClsExtra: 0,
++            cbWndExtra: 0,
++            hInstance: hinstance,
++            hIcon: icon_idle,
++            hCursor: null_mut(),
++            hbrBackground: null_mut(),
++            lpszMenuName: null_mut(),
++            lpszClassName: class_w.as_ptr(),
++            hIconSm: icon_idle,
++        };
++        unsafe {
++            RegisterClassExW(&wc);
++        }
++
++        let title_w = to_wide("RustDesk Mini Host Tray");
++        let hwnd = unsafe {
++            CreateWindowExW(
++                0,
++                class_w.as_ptr(),
++                title_w.as_ptr(),
++                0,
++                0,
++                0,
++                0,
++                0,
++                null_mut(),
++                null_mut(),
++                hinstance,
++                null_mut(),
++            )
++        };
++        if hwnd.is_null() {
++            let err = io::Error::last_os_error();
++            unsafe {
++                if !icon_idle.is_null() {
++                    DestroyIcon(icon_idle);
++                }
++                if !icon_connected.is_null() {
++                    DestroyIcon(icon_connected);
++                }
++                CloseHandle(mutex);
++            }
++            return Err(err);
++        }
++
++        unsafe {
++            update_notify_icon(hwnd, NIM_ADD);
++        }
++
++        // Background poller keeps Win32 message loop completely non-blocking.
++        let poller_stop = Arc::clone(&stop_flag);
++        let hwnd_val = hwnd as usize;
++        std::thread::Builder::new()
++            .name("mini-tray-poller".to_owned())
++            .spawn(move || {
++                while !poller_stop.load(Ordering::Acquire) {
++                    let latest = mini_ipc::query_status().ok();
++                    if let Some(rt) = TRAY_STATE.get() {
++                        let changed = if let Ok(mut guard) = rt.status.lock() {
++                            if *guard != latest {
++                                *guard = latest;
++                                true
++                            } else {
++                                false
++                            }
++                        } else {
++                            false
++                        };
++                        if changed {
++                            unsafe {
++                                PostMessageW(hwnd_val as HWND, WM_APP_STATUS_UPDATE, 0, 0);
++                            }
++                        }
++                    }
++                    std::thread::sleep(Duration::from_millis(1500));
++                }
++            })
++            .ok();
++
++        let mut msg: MSG = unsafe { mem::zeroed() };
++        while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
++            unsafe {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++
++        stop_flag.store(true, Ordering::Release);
++        unsafe {
++            if !icon_idle.is_null() {
++                DestroyIcon(icon_idle);
++            }
++            if !icon_connected.is_null() {
++                DestroyIcon(icon_connected);
++            }
++            CloseHandle(mutex);
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tray_menu_is_strictly_read_only_plus_single_disconnect_action() {
++        let idle = HostStatus {
++            state: HostState::Idle,
++            active_peer_ip: None,
++            active_connections: 0,
++            listen_addr: "10.0.6.2".to_owned(),
++            port: 21118,
++            allowed_ips: vec!["10.0.6.1/32".to_owned()],
++            max_connections: 1,
++            allow_disconnect: true,
++        };
++        let idle_menu = build_tray_menu(Some(&idle));
++        let actionable: Vec<_> = idle_menu
++            .iter()
++            .filter(|i| !i.is_separator && i.id != IDM_STATUS_LABEL)
++            .collect();
++        assert_eq!(actionable.len(), 1);
++        assert_eq!(actionable[0].id, IDM_DISCONNECT);
++        assert!(!actionable[0].enabled);
++
++        let connected = HostStatus {
++            state: HostState::Connected,
++            active_peer_ip: Some("10.0.6.1".to_owned()),
++            active_connections: 1,
++            ..idle.clone()
++        };
++        let conn_menu = build_tray_menu(Some(&connected));
++        let actionable: Vec<_> = conn_menu
++            .iter()
++            .filter(|i| !i.is_separator && i.id != IDM_STATUS_LABEL)
++            .collect();
++        assert_eq!(actionable.len(), 1);
++        assert_eq!(actionable[0].id, IDM_DISCONNECT);
++        assert!(actionable[0].enabled);
++
++        // Verify NO quit / stop / settings / password items exist in any state.
++        for menu in [idle_menu, conn_menu, build_tray_menu(None)] {
++            for item in menu {
++                let lower = item.label.to_ascii_lowercase();
++                for forbidden in ["quit", "exit", "stop", "password", "setting", "config", "退出", "停止", "设置", "密码"] {
++                    assert!(
++                        !lower.contains(forbidden),
++                        "forbidden tray menu label '{}' contains '{}'",
++                        item.label,
++                        forbidden
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn tray_icon_and_tooltip_reflect_state_and_length_bounds() {
++        let idle = HostStatus::default();
++        assert_eq!(icon_kind_for_status(Some(&idle)), TrayIconKind::Idle);
++        assert_eq!(icon_kind_for_status(None), TrayIconKind::Unavailable);
++        assert!(format_tray_tooltip(Some(&idle)).contains("Idle"));
++
++        let conn = HostStatus {
++            state: HostState::Connected,
++            active_peer_ip: Some("10.0.6.1".to_owned()),
++            active_connections: 1,
++            ..idle
++        };
++        assert_eq!(icon_kind_for_status(Some(&conn)), TrayIconKind::Connected);
++        let tip = format_tray_tooltip(Some(&conn));
++        assert!(tip.contains("10.0.6.1"));
++        assert!(tip.chars().count() <= MAX_WIN32_TOOLTIP_CHARS);
++    }
++}
+diff --git a/src/platform/mod.rs b/src/platform/mod.rs
+index f663dd4..143f582 100644
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -14,7 +14,7 @@ pub mod win_device;
+ #[cfg(target_os = "macos")]
+ pub mod macos;
+ 
+-#[cfg(target_os = "macos")]
++#[cfg(all(target_os = "macos", feature = "sciter"))]
+ pub mod delegate;
+ 
+ #[cfg(target_os = "linux")]
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index ade1629..88de697 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -560,6 +560,192 @@ pub fn start_os_service() {
+     }
+ }
+ 
++define_windows_service!(ffi_mini_service_main, mini_service_main);
++
++fn mini_service_main(arguments: Vec<OsString>) {
++    if let Err(e) = run_mini_service(arguments) {
++        log::error!("run_mini_service failed: {}", e);
++    }
++}
++
++/// Entry point for Windows SCM service `RustDeskMiniSvc` (`rustdesk-mini-host.exe --service`).
++pub fn start_mini_os_service() {
++    if let Err(e) = windows_service::service_dispatcher::start(
++        crate::mini_host::MINI_HOST_SERVICE_NAME,
++        ffi_mini_service_main,
++    ) {
++        log::error!("start_mini_os_service failed: {}", e);
++    }
++}
++
++unsafe fn terminate_child_process(h_process: HANDLE) {
++    if h_process.is_null() {
++        return;
++    }
++    let _ = winapi::um::processthreadsapi::TerminateProcess(h_process, 0);
++    let _ = winapi::um::synchapi::WaitForSingleObject(h_process, 3000);
++    let _ = CloseHandle(h_process);
++}
++
++fn launch_mini_server(session_id: DWORD) -> ResultType<HANDLE> {
++    let exe = std::env::current_exe()?;
++    let cmd = format!("\"{}\" --server", exe.to_str().unwrap_or(""));
++    launch_privileged_process(session_id, &cmd)
++}
++
++fn try_launch_mini_tray(session_id: DWORD) {
++    let tray_enabled = crate::mini_config::load_config()
++        .map(|c| c.tray.enabled)
++        .unwrap_or(true);
++    if !tray_enabled || session_id == 0 || session_id == 0xFFFFFFFF {
++        return;
++    }
++    if let Ok(exe) = std::env::current_exe() {
++        if let Some(exe_str) = exe.to_str() {
++            let _ = run_exe_in_session(exe_str, vec!["--tray"], session_id, false);
++        }
++    }
++}
++
++#[tokio::main(flavor = "current_thread")]
++async fn run_mini_service(_arguments: Vec<OsString>) -> ResultType<()> {
++    let event_handler = move |control_event| -> ServiceControlHandlerResult {
++        log::info!("RustDeskMiniSvc control event: {:?}", control_event);
++        match control_event {
++            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
++            ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
++                send_close(crate::POSTFIX_SERVICE).ok();
++                ServiceControlHandlerResult::NoError
++            }
++            _ => ServiceControlHandlerResult::NotImplemented,
++        }
++    };
++
++    let status_handle =
++        service_control_handler::register(crate::mini_host::MINI_HOST_SERVICE_NAME, event_handler)?;
++
++    status_handle.set_service_status(ServiceStatus {
++        service_type: SERVICE_TYPE,
++        current_state: ServiceState::Running,
++        controls_accepted: ServiceControlAccept::STOP
++            | ServiceControlAccept::SHUTDOWN
++            | ServiceControlAccept::PRESHUTDOWN,
++        exit_code: ServiceExitCode::Win32(0),
++        checkpoint: 0,
++        wait_hint: Duration::default(),
++        process_id: None,
++    })?;
++
++    let mut session_id = unsafe { get_current_session(share_rdp()) };
++    log::info!("RustDeskMiniSvc active session id: {}", session_id);
++    let mut h_process = launch_mini_server(session_id).unwrap_or(NULL);
++    try_launch_mini_tray(session_id);
++    let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
++    let mut stored_usid = None;
++    let mut last_tray_check = Instant::now();
++
++    loop {
++        let sids: Vec<_> = get_available_sessions(false)
++            .iter()
++            .map(|e| e.sid)
++            .collect();
++        if !sids.contains(&session_id) || !is_share_rdp() {
++            let current_active_session = unsafe { get_current_session(share_rdp()) };
++            if current_active_session != 0xFFFFFFFF && session_id != current_active_session {
++                session_id = current_active_session;
++                unsafe { terminate_child_process(h_process) };
++                h_process = launch_mini_server(session_id).unwrap_or(NULL);
++                try_launch_mini_tray(session_id);
++            }
++        }
++
++        let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
++        match res {
++            Ok(Some(Ok(stream))) => {
++                let mut stream = ipc::Connection::new(stream);
++                let expected_active_session_id =
++                    resolve_expected_active_session_id_for_service(session_id);
++                if !authorize_service_scoped_ipc_connection(&stream, expected_active_session_id) {
++                    continue;
++                }
++                if let Ok(Some(data)) = stream.next_timeout(1000).await {
++                    match data {
++                        ipc::Data::Close => {
++                            log::info!("RustDeskMiniSvc stop requested");
++                            break;
++                        }
++                        ipc::Data::SAS => {
++                            send_sas();
++                        }
++                        ipc::Data::UserSid(Some(usid)) => {
++                            if session_id != usid {
++                                log::info!(
++                                    "RustDeskMiniSvc session changed from {} to {}",
++                                    session_id,
++                                    usid
++                                );
++                                session_id = usid;
++                                stored_usid = Some(session_id);
++                                unsafe { terminate_child_process(h_process) };
++                                h_process = launch_mini_server(session_id).unwrap_or(NULL);
++                                try_launch_mini_tray(session_id);
++                            }
++                        }
++                        _ => {}
++                    }
++                }
++            }
++            Ok(_) => {}
++            Err(_) => {
++                unsafe {
++                    let tmp = get_current_session(share_rdp());
++                    if tmp != 0xFFFFFFFF && tmp != session_id && stored_usid != Some(session_id) {
++                        log::info!("RustDeskMiniSvc session changed from {} to {}", session_id, tmp);
++                        session_id = tmp;
++                        terminate_child_process(h_process);
++                        h_process = NULL;
++                    }
++                    let mut exit_code: DWORD = 0;
++                    if h_process.is_null()
++                        || (GetExitCodeProcess(h_process, &mut exit_code) == TRUE
++                            && exit_code != STILL_ACTIVE
++                            && CloseHandle(h_process) == TRUE)
++                    {
++                        match launch_mini_server(session_id) {
++                            Ok(ptr) => {
++                                h_process = ptr;
++                                try_launch_mini_tray(session_id);
++                            }
++                            Err(err) => {
++                                log::error!("RustDeskMiniSvc failed to launch --server: {}", err);
++                                h_process = NULL;
++                            }
++                        }
++                    }
++                }
++                if last_tray_check.elapsed() >= Duration::from_secs(10) {
++                    last_tray_check = Instant::now();
++                    try_launch_mini_tray(session_id);
++                }
++            }
++        }
++    }
++
++    unsafe { terminate_child_process(h_process) };
++
++    status_handle.set_service_status(ServiceStatus {
++        service_type: SERVICE_TYPE,
++        current_state: ServiceState::Stopped,
++        controls_accepted: ServiceControlAccept::empty(),
++        exit_code: ServiceExitCode::Win32(0),
++        checkpoint: 0,
++        wait_hint: Duration::default(),
++        process_id: None,
++    })?;
++
++    Ok(())
++}
++
+ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+ 
+ extern "C" {
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index ad39a82..4e5853b 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -16,6 +16,8 @@ pub async fn start_direct_server() {
+ 
+ async fn listen() -> ResultType<()> {
+     let cfg = crate::mini_config::check_config_and_acl()?;
++    let tracker = crate::mini_ipc::global_tracker();
++    tracker.set_network_info(&cfg);
+     let (salt, key) = crate::mini_config::credentials(&cfg.auth.permanent_password_hash)?;
+     let network = cfg.network;
+     let listener = tokio::net::TcpListener::bind((network.listen_addr, network.port)).await?;
+@@ -39,21 +41,27 @@ async fn listen() -> ResultType<()> {
+             ..Default::default()
+         };
+         let server = server.clone();
++        let guard = tracker.register_session(addr.ip().to_string());
+         tokio::spawn(async move {
+             let _permit = permit;
+             let Ok(local) = stream.local_addr() else {
+                 return;
+             };
+-            if let Err(err) = crate::server::create_tcp_connection(
+-                server,
+-                Stream::from(stream, local),
+-                addr,
+-                false,
+-                meta,
+-            )
+-            .await
+-            {
+-                log::trace!("Direct session ended: {err}");
++            tokio::select! {
++                res = crate::server::create_tcp_connection(
++                    server,
++                    Stream::from(stream, local),
++                    addr,
++                    false,
++                    meta,
++                ) => {
++                    if let Err(err) = res {
++                        log::trace!("Direct session ended: {err}");
++                    }
++                }
++                _ = guard.cancelled() => {
++                    log::info!("Direct session from {} disconnected by local IPC", addr.ip());
++                }
+             }
+         });
+     }
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 3b19427..d6615df 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -6101,6 +6101,20 @@ async fn start_ipc(
+     if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+         stream = Some(s);
+     }
++    if stream.is_none() {
++        if crate::mini_host::is_headless_host() {
++            for _ in 0..10 {
++                sleep(0.1).await;
++                if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
++                    stream = Some(s);
++                    break;
++                }
++            }
++            if stream.is_none() {
++                bail!("Headless in-process cm IPC unavailable");
++            }
++        }
++    }
+     if stream.is_none() {
+         let args = vec!["--cm"];
+         let run_done;
+diff --git a/src/ui_cm_interface.rs b/src/ui_cm_interface.rs
+index 64e1370..f567e29 100644
+--- a/src/ui_cm_interface.rs
++++ b/src/ui_cm_interface.rs
+@@ -878,6 +878,60 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
+     quit_cm();
+ }
+ 
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++#[derive(Clone)]
++struct HeadlessUiCm;
++
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++impl InvokeUiCM for HeadlessUiCm {
++    fn add_connection(&self, _client: &Client) {}
++    fn remove_connection(&self, _id: i32, _close: bool) {}
++    fn new_message(&self, _id: i32, _text: String) {}
++    fn change_theme(&self, _dark: String) {}
++    fn change_language(&self) {}
++    fn show_elevation(&self, _show: bool) {}
++    fn update_voice_call_state(&self, _client: &Client) {}
++    fn file_transfer_log(&self, _action: &str, _log: &str) {}
++}
++
++/// In-process headless `_cm` IPC handler for `rustdesk-mini-host`.
++/// Enables file transfer without launching any GUI `--cm` process.
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++pub async fn run_headless_cm() {
++    let cm = ConnectionManager {
++        ui_handler: HeadlessUiCm,
++    };
++    #[cfg(target_os = "windows")]
++    {
++        let enabled = crate::Connection::is_permission_enabled_locally(OPTION_ENABLE_FILE_TRANSFER);
++        let mut lock = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
++            .lock()
++            .unwrap();
++        ContextSend::enable(enabled);
++        *lock = Some(enabled);
++    }
++    match ipc::new_listener("_cm").await {
++        Ok(mut incoming) => {
++            while let Some(result) = incoming.next().await {
++                match result {
++                    Ok(stream) => {
++                        tokio::spawn(IpcTaskRunner::<HeadlessUiCm>::ipc_task(
++                            Connection::new(stream),
++                            cm.clone(),
++                        ));
++                    }
++                    Err(err) => {
++                        log::error!("Headless cm accept error: {:?}", err);
++                    }
++                }
++            }
++        }
++        Err(err) => {
++            log::error!("Failed to start headless cm ipc server: {}", err);
++        }
++    }
++}
++
+ #[cfg(target_os = "android")]
+ #[tokio::main(flavor = "current_thread")]
+ pub async fn start_listen<T: InvokeUiCM>(
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+index d9146f2..113967d 100644
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -690,9 +690,9 @@ impl<T: InvokeUiSession> Session<T> {
+ 
+     #[cfg(not(feature = "flutter"))]
+     pub fn get_chatbox(&self) -> String {
+-        #[cfg(feature = "inline")]
++        #[cfg(all(feature = "inline", feature = "sciter"))]
+         return crate::ui::inline::get_chatbox();
+-        #[cfg(not(feature = "inline"))]
++        #[cfg(not(all(feature = "inline", feature = "sciter")))]
+         return "".to_owned();
+     }
+ 
