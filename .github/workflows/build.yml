@@ -1,0 +1,96 @@
+name: RustDesk Mini Build
+
+on:
+  push:
+    branches:
+      - main
+      - feat/rustdesk-mini-build
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      smoke_test_only:
+        description: "仅运行审计自检与上游基线报告生成（不阻断于未 Patch 的上游基线；不可用于正式构建）"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-and-audit:
+    name: Prepare Upstream & Zero-Outbound Audit
+    runs-on: windows-latest
+    outputs:
+      audit_passed: ${{ steps.audit.outputs.audit_passed }}
+    steps:
+      - name: Checkout rustdesk-mini-build
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run audit & patch self-tests (injection block + clean pass)
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Fetch locked upstream & apply patch queues
+        shell: pwsh
+        run: |
+          pwsh -File scripts/apply-patches.ps1 -UpstreamDir upstream-src
+
+      - name: Run zero-outbound static audit gate
+        id: audit
+        shell: pwsh
+        env:
+          SMOKE_TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_test_only }}
+        run: |
+          python scripts/audit-zero-outbound.py `
+            --target upstream-src `
+            --output zero-outbound-audit.txt `
+            --allowlist scripts/audit-allowlist.json `
+            --upstream-env upstream.env
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            "audit_passed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          "audit_passed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($env:SMOKE_TEST_ONLY -eq "true" -and $code -eq 1) {
+            Write-Warning "smoke_test_only=true: 上游基线检出外联代码（exit=1），已保留报告用于观测；正式构建门禁仍处于关闭放行状态 (audit_passed=false)。"
+            exit 0
+          }
+          exit $code
+
+      - name: Upload zero-outbound-audit.txt artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-outbound-audit-report
+          path: zero-outbound-audit.txt
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 后续 #331 双端并行构建与 Release 打包扩展预留位：
+  #
+  # build-host-win64:
+  #   needs: [prepare-and-audit]
+  #   if: needs.prepare-and-audit.outputs.audit_passed == 'true'
+  #   runs-on: windows-latest
+  #   ...
+  #
+  # build-client-win64:
+  #   needs: [prepare-and-audit]
+  #   if: needs.prepare-and-audit.outputs.audit_passed == 'true'
+  #   runs-on: windows-latest
+  #   ...
+  #
+  # package-and-release:
+  #   needs: [prepare-and-audit, build-host-win64, build-client-win64]
+  #   runs-on: windows-latest
+  #   ...
+  # ---------------------------------------------------------------------------
