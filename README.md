@@ -25,7 +25,7 @@ rustdesk-mini-build/
 │   └── test_audit_zero_outbound.py    # 审计门禁与 Patch 脚本自动化单元测试（unittest）
 └── .github/
     └── workflows/
-        └── build.yml                  # GitHub Actions 流水线（当前含 prepare-and-audit 门禁）
+        └── build.yml                  # 审计、依赖预热、桥接生成、双端编译与发布
 ```
 
 ## 上游基线（`upstream.env`）
@@ -43,9 +43,12 @@ rustdesk-mini-build/
 
 ## 本地使用与验证
 
-### 1. 运行审计与 Patch 脚本单元测试
+### 1. 运行单元测试
+
+使用 Python 3.11 或更新版本。补丁重放测试需将 `RUSTDESK_UPSTREAM_CACHE` 指向已初始化 `libs/hbb_common` 的干净上游副本，否则会跳过。
 
 ```bash
+python3 -m pip install PyYAML
 python3 -m unittest discover -s tests -v
 ```
 
@@ -91,3 +94,53 @@ python3 scripts/audit-zero-outbound.py \
 - 严禁使用 `*`、`?`、`[`、`]` 通配符或 `..` 路径穿越；
 - 每条豁免必须填写明确的 `reason`（至少 4 个字符），可选 `match_substring` 进一步收窄范围；
 - 配置违规时脚本直接以退出码 `2` 失败。
+
+## Windows x64 构建和发布
+
+在 Actions 的 **RustDesk Mini Build** 中选择分支后运行。首次可勾选 `warm_cache_only`，只做单测、补丁校验、审计和静态视频库预热。常规运行也会自动补齐冷缓存。建议在默认分支预热，其他分支的缓存受 GitHub 引用范围限制。
+
+1. `prepare-and-audit` 在 Linux 上用 PowerShell 应用完整队列。审计通过才打包源码，保留 `.cargo` 和 `.github`，排除 Git 元数据。
+2. `warm-vcpkg-cache` 在 Windows 上用 `vcpkg-manifest.json` 替换上游清单，复用上游 overlay。主机与目标 triplet 均为 `x64-windows-static`。缓存键取决于 `upstream.env` 和清单内容，缓存目录为 `C:\mini-vcpkg\installed`。编译后清理中间文件。两个编译任务只恢复精确匹配的缓存，若被驱逐或保存失败，请检查缓存配额后重新预热。
+3. `generate-bridge` 并行使用 Linux、Flutter 3.22.3、cargo-expand 1.0.95 和 flutter_rust_bridge_codegen 1.80.1。仅把生成的 Rust 和 Dart 文件交给控制端，生成时修改的依赖锁不进入 Windows 构建。
+4. 两端各自在 Windows x64 MSVC 环境还原源码和依赖，使用 `upstream.env` 指定的 Rust 和 LLVM，设置 `LIBCLANG_PATH`、`VCPKG_ROOT`。控制端另装 Flutter 3.24.5，校验并替换上游 Windows 引擎、应用下拉菜单补丁和解析锁定的 Dart 依赖。精确命令见 `.github/workflows/build.yml` 和 `.github/actions/windows-build/action.yml`。
+
+准备好对应环境后，在打过补丁的上游根目录分别执行以下命令。Host 无需 Flutter SDK。
+
+```powershell
+cargo build --release --bin rustdesk-mini-host --no-default-features --features hwcodec,vram
+```
+
+```powershell
+cargo build --release --lib --no-default-features --features flutter,hwcodec,vram
+cargo build --release -p dylib_virtual_display
+Set-Location flutter
+flutter build windows --release
+```
+
+Host 取 `target/release/rustdesk-mini-host.exe`。Client 由 CMake 自动安装 `target/release/librustdesk.dll`，再将 `target/release/dylib_virtual_display.dll` 复制到 `flutter/build/windows/x64/runner/Release/`，旧版布局省略 `x64/`。保留整个运行目录。
+
+分支推送和默认手动构建只上传 Actions 产物。推送 `v*` 标签自动发布。手动发布需填写 `release_tag`、关闭 `dry_run` 和 `warm_cache_only`。`release` 产物和正式 Release 都包含四个文件。
+
+- `rustdesk-mini-host-win-x64.zip` 包含 Host、安装和卸载脚本、示例配置。
+- `rustdesk-mini-client-win-x64.zip` 包含 Viewer、运行时和插件 DLL、`data/`。
+- `SHA256SUMS.txt` 给出两份 ZIP 和解压后两个主程序的 SHA-256，可用 `Get-FileHash` 核验。
+- `zero-outbound-audit.txt` 记录静态源码审计结果。运行时网络行为仍需在目标机验证。
+
+## Windows 绿色部署
+
+将 Host 包解压到独立目录，在该目录打开管理员 PowerShell 7.4 或更新版本，执行 `.\install-host-service.ps1`。首次安装按提示设置永久密码，空哈希无法通过 `--check-config`。程序安装到 `%ProgramFiles%\rustdesk-mini`，配置在 `%ProgramData%\rustdesk-mini\config.toml`，仅 SYSTEM 与 Administrators 可访问。升级会停止服务并保留配置，`-ForceConfig` 会覆盖配置并要求重设密码。
+
+服务设为自动启动，安装结束时保持停止。默认只监听回环地址。远程使用前，将 `listen_addr` 改为实际内网 IP，将 `allowed_ips` 限制为桥接机地址。按实际地址调整安装脚本输出的防火墙命令，首次部署示例如下。确认网络配置文件适用，并检查是否已有更宽泛的入站规则。
+
+```powershell
+$exe = "$env:ProgramFiles\rustdesk-mini\rustdesk-mini-host.exe"
+New-NetFirewallRule -DisplayName 'RustDesk Mini Block Out' -Direction Outbound -Action Block -Program $exe -Profile Any
+New-NetFirewallRule -DisplayName 'RustDesk Mini TCP' -Direction Inbound -Action Allow -Program $exe -Protocol TCP -LocalPort 21118 -LocalAddress 10.0.6.2 -RemoteAddress 10.0.6.1/32 -Profile Private,Domain
+& $exe --check-config
+if ($LASTEXITCODE -eq 0) { Start-Service RustDeskMiniSvc }
+& $exe --show-status
+```
+
+需要修改密码时，先停止服务，再执行 `& $exe --set-password` 并重新校验启动。控制端完整解压后运行 `.\rustdesk-mini-client.exe --connect 10.0.6.2:21118`。
+
+在 Host 解压目录执行 `.\uninstall-host-service.ps1` 停止并删除服务，默认保留程序和配置。`-PurgeConfig` 和 `-RemoveInstallDir` 分别递归删除配置目录和安装目录。手动添加的防火墙规则需按实际名称另行清理。

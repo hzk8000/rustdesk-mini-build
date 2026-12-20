@@ -1,0 +1,42 @@
+name: Windows x64 编译环境
+description: 恢复审计后的源码、静态库与 Rust 工具链
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: audited-source
+    - shell: pwsh
+      run: |
+        tar -xf source.tar
+        if ($LASTEXITCODE) { throw '源码解包失败' }
+        Remove-Item source.tar
+        Get-Content upstream.env | Where-Object { $_ -match '^\w+=' } >> $env:GITHUB_ENV
+        Get-PSDrive -PSProvider FileSystem
+    - uses: actions/cache/restore@v4
+      with:
+        path: C:\mini-vcpkg\installed
+        key: vcpkg-x64-windows-static-${{ hashFiles('upstream.env', 'vcpkg-manifest.json') }}
+        fail-on-cache-miss: true
+    - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+      with:
+        version: ${{ env.LLVM_VERSION }}
+    - shell: pwsh
+      run: |
+        $clang = Split-Path (Get-Command clang.exe).Source
+        if (!(Test-Path "$clang/libclang.dll")) { throw '缺少 libclang.dll' }
+        "LIBCLANG_PATH=$clang" >> $env:GITHUB_ENV
+        'VCPKG_ROOT=C:\mini-vcpkg' >> $env:GITHUB_ENV
+        "VCPKG_DEFAULT_HOST_TRIPLET=$env:VCPKG_TRIPLET" >> $env:GITHUB_ENV
+    - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.RUST_VERSION }}
+        targets: x86_64-pc-windows-msvc
+        components: rustfmt
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: upstream-src
+        key: ${{ hashFiles('upstream.env', 'vcpkg-manifest.json') }}
+    - uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64

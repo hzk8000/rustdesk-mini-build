@@ -2,17 +2,21 @@ name: RustDesk Mini Build
 
 on:
   push:
-    branches:
-      - main
-      - feat/rustdesk-mini-build
-    tags:
-      - "v*"
+    branches: ['**']
+    tags: ['v*']
   workflow_dispatch:
     inputs:
-      smoke_test_only:
-        description: "仅运行审计自检与上游基线报告生成（不阻断于未 Patch 的上游基线；不可用于正式构建）"
+      release_tag:
+        description: 手动发布的目标标签
+        type: string
+        default: ''
+      dry_run:
+        description: 只构建和上传产物
         type: boolean
-        required: false
+        default: true
+      warm_cache_only:
+        description: 只审计和预热视频依赖
+        type: boolean
         default: false
 
 permissions:
@@ -20,77 +24,231 @@ permissions:
 
 jobs:
   prepare-and-audit:
-    name: Prepare Upstream & Zero-Outbound Audit
-    runs-on: windows-latest
-    outputs:
-      audit_passed: ${{ steps.audit.outputs.audit_passed }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
     steps:
-      - name: Checkout rustdesk-mini-build
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
-      - name: Run audit & patch self-tests (injection block + clean pass)
-        shell: pwsh
+          python-version: '3.12'
+      - name: 在干净上游副本上运行全部测试
         run: |
-          python -m unittest discover -s tests -v
-
-      - name: Fetch locked upstream & apply patch queues
-        shell: pwsh
+          python -m pip install PyYAML
+          source upstream.env
+          git clone --depth 1 --branch "$UPSTREAM_TAG" "$UPSTREAM_REPO" upstream-src
+          git -C upstream-src submodule update --init libs/hbb_common
+          RUSTDESK_UPSTREAM_CACHE="$PWD/upstream-src" python -m unittest discover -s tests -v
+      - name: 校验提交并应用补丁
+        run: pwsh -File scripts/apply-patches.ps1 -UpstreamDir upstream-src -SkipClone
+      - name: 零外联强制门禁
         run: |
-          pwsh -File scripts/apply-patches.ps1 -UpstreamDir upstream-src
-
-      - name: Run zero-outbound static audit gate
-        id: audit
-        shell: pwsh
-        env:
-          SMOKE_TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.smoke_test_only }}
-        run: |
-          python scripts/audit-zero-outbound.py `
-            --target upstream-src `
-            --output zero-outbound-audit.txt `
-            --allowlist scripts/audit-allowlist.json `
+          python scripts/audit-zero-outbound.py --target upstream-src \
+            --output zero-outbound-audit.txt --allowlist scripts/audit-allowlist.json \
             --upstream-env upstream.env
-          $code = $LASTEXITCODE
-          if ($code -eq 0) {
-            "audit_passed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            exit 0
-          }
-          "audit_passed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          if ($env:SMOKE_TEST_ONLY -eq "true" -and $code -eq 1) {
-            Write-Warning "smoke_test_only=true: 上游基线检出外联代码（exit=1），已保留报告用于观测；正式构建门禁仍处于关闭放行状态 (audit_passed=false)。"
-            exit 0
-          }
-          exit $code
-
-      - name: Upload zero-outbound-audit.txt artifact
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: zero-outbound-audit-report
           path: zero-outbound-audit.txt
           if-no-files-found: error
+      - run: tar --exclude=.git -cf source.tar upstream-src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audited-source
+          path: source.tar
+          retention-days: 2
 
-  # ---------------------------------------------------------------------------
-  # 后续 #331 双端并行构建与 Release 打包扩展预留位：
-  #
-  # build-host-win64:
-  #   needs: [prepare-and-audit]
-  #   if: needs.prepare-and-audit.outputs.audit_passed == 'true'
-  #   runs-on: windows-latest
-  #   ...
-  #
-  # build-client-win64:
-  #   needs: [prepare-and-audit]
-  #   if: needs.prepare-and-audit.outputs.audit_passed == 'true'
-  #   runs-on: windows-latest
-  #   ...
-  #
-  # package-and-release:
-  #   needs: [prepare-and-audit, build-host-win64, build-client-win64]
-  #   runs-on: windows-latest
-  #   ...
-  # ---------------------------------------------------------------------------
+  warm-vcpkg-cache:
+    needs: prepare-and-audit
+    runs-on: windows-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: video
+        with:
+          path: C:\mini-vcpkg\installed
+          key: vcpkg-x64-windows-static-${{ hashFiles('upstream.env', 'vcpkg-manifest.json') }}
+      - uses: actions/download-artifact@v4
+        if: steps.video.outputs.cache-hit != 'true'
+        with:
+          name: audited-source
+      - if: steps.video.outputs.cache-hit != 'true'
+        run: Get-Content upstream.env | Where-Object { $_ -match '^\w+=' } >> $env:GITHUB_ENV
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        if: steps.video.outputs.cache-hit != 'true'
+        with:
+          vcpkgDirectory: C:\mini-vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+      - name: 编译 Windows 静态视频库
+        if: steps.video.outputs.cache-hit != 'true'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-PSDrive -PSProvider FileSystem
+          tar -xf source.tar upstream-src/res
+          Remove-Item source.tar
+          Copy-Item vcpkg-manifest.json upstream-src/vcpkg.json
+          Set-Location upstream-src
+          $env:VCPKG_DEFAULT_HOST_TRIPLET = $env:VCPKG_TRIPLET
+          $env:VCPKG_BINARY_SOURCES = 'clear'
+          & "$env:VCPKG_ROOT/vcpkg.exe" install --triplet $env:VCPKG_TRIPLET `
+            "--x-install-root=$env:VCPKG_ROOT/installed" --clean-after-build
+
+  generate-bridge:
+    needs: prepare-and-audit
+    if: ${{ !inputs.warm_cache_only }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: audited-source
+      - run: |
+          tar -xf source.tar
+          grep '^RUST_VERSION=' upstream.env >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.22.3'
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream-src
+      - working-directory: upstream-src
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          patch -p1 < .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          tar -cf ../bridge.tar src/bridge_generated{,.io}.rs flutter/lib/generated_bridge{,.freezed}.dart
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge
+          path: bridge.tar
+
+  build-host-win64:
+    needs: [prepare-and-audit, warm-vcpkg-cache]
+    if: ${{ !inputs.warm_cache_only }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/windows-build
+      - working-directory: upstream-src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --bin rustdesk-mini-host --no-default-features --features hwcodec,vram
+          $exe = Get-Item target/release/rustdesk-mini-host.exe
+          $imports = dumpbin /dependents $exe.FullName
+          if ($imports -match 'flutter.*\.dll|librustdesk\.dll') { throw 'Host 引入了图形端依赖' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host
+          path: upstream-src/target/release/rustdesk-mini-host.exe
+          if-no-files-found: error
+
+  build-client-win64:
+    needs: [prepare-and-audit, warm-vcpkg-cache, generate-bridge]
+    if: ${{ !inputs.warm_cache_only }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/windows-build
+      - uses: actions/download-artifact@v4
+        with:
+          name: bridge
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - working-directory: upstream-src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          tar -xf ../bridge.tar
+          flutter precache --windows
+          $engine = "$env:FLUTTER_ROOT/bin/cache/artifacts/engine/windows-x64-release"
+          Invoke-WebRequest https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile engine.zip
+          if ((Get-FileHash engine.zip).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw '引擎校验失败' }
+          Expand-Archive engine.zip $engine -Force
+          Remove-Item engine.zip
+          $patch = Resolve-Path .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          git -C $env:FLUTTER_ROOT restore packages/flutter/lib/src/material/dropdown_menu.dart
+          git -C $env:FLUTTER_ROOT apply $patch.Path
+          Push-Location flutter
+          flutter pub get --enforce-lockfile
+          Pop-Location
+          cargo build --release --lib --no-default-features --features flutter,hwcodec,vram
+          Get-Item target/release/librustdesk.dll
+          cargo build --release -p dylib_virtual_display
+          Set-Location flutter
+          flutter build windows --release
+          $bundle = 'build/windows/x64/runner/Release'
+          if (!(Test-Path $bundle)) { $bundle = 'build/windows/runner/Release' }
+          Copy-Item ../target/release/dylib_virtual_display.dll $bundle
+          foreach ($file in 'rustdesk-mini-client.exe','librustdesk.dll','flutter_windows.dll','data/icudtl.dat','data/app.so','data/flutter_assets') {
+            Get-Item "$bundle/$file"
+          }
+          foreach ($line in (dumpbin /dependents "$bundle/rustdesk-mini-client.exe")) {
+            if ($line -match '^\s+(\S*plugin\S*\.dll)\s*$') { Get-Item "$bundle/$($Matches[1])" }
+          }
+          Move-Item $bundle "$env:GITHUB_WORKSPACE/client"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client
+          path: client/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  package-and-release:
+    needs: [prepare-and-audit, build-host-win64, build-client-win64]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{host,client,zero-outbound-audit-report}'
+          path: artifacts
+      - run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory dist
+          Copy-Item scripts/install-host-service.ps1,scripts/uninstall-host-service.ps1,config.example.toml artifacts/host
+          Copy-Item artifacts/zero-outbound-audit-report/zero-outbound-audit.txt dist
+          foreach ($role in 'host','client') {
+            $zip = "dist/rustdesk-mini-$role-win-x64.zip"
+            tar -a -cf $zip -C "artifacts/$role" .
+            Get-FileHash $zip,"artifacts/$role/rustdesk-mini-$role.exe" -Algorithm SHA256 |
+              ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } >> dist/SHA256SUMS.txt
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: >-
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+          (github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.release_tag != '')
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/rustdesk-mini-host-win-x64.zip
+            dist/rustdesk-mini-client-win-x64.zip
+            dist/SHA256SUMS.txt
+            dist/zero-outbound-audit.txt

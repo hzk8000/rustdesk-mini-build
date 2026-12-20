@@ -1,0 +1,22 @@
+[network]
+# 默认只监听本机。远程部署时改成受控机指定的内网网卡 IP。
+listen_addr = "127.0.0.1"
+# 仅开放这一条 TCP 监听端口，修改后同步更新防火墙。
+port = 21118
+# 允许的来源 IP 或 CIDR，建议只填桥接机地址。空数组将取消应用层来源限制。
+allowed_ips = ["127.0.0.1/32"]
+# 同时允许的连接数，必须大于零。
+max_connections = 1
+
+[auth]
+# 留空时禁止启动。使用管理员 CLI --set-password 写入加盐哈希，切勿填明文。
+permanent_password_hash = ""
+# 永久禁用一次性密码和点击接受。
+allow_one_time_password = false
+allow_click_to_accept = false
+
+[tray]
+# 在活动用户会话显示连接状态。
+enabled = true
+# 允许用户通过托盘主动断开连接。
+allow_disconnect = true
