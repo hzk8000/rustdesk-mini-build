@@ -1,0 +1,1360 @@
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 01a20d7..8fd00bd 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -1,4 +1,5 @@
+ import 'package:flutter_hbb/utils/mini_links.dart';
++import 'package:flutter_hbb/utils/mini_direct.dart';
+ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:math';
+@@ -2285,117 +2286,77 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+   String? id;
+   String? password;
+   String? switchUuid;
+-  bool? forceRelay;
+-  var loginMethod = '';
++  bool hasConnectIntent = false;
+   for (int i = 0; i < args.length; i++) {
+-    switch (args[i]) {
+-      case '--connect':
+-      case '--play':
+-        type = UriLinkType.remoteDesktop;
++    final arg = args[i];
++    if (arg == '--connect' || arg == '--play') {
++      hasConnectIntent = true;
++      type = UriLinkType.remoteDesktop;
++      if (i + 1 < args.length) {
+         id = args[i + 1];
+         i++;
+-        break;
+-      case '--file-transfer':
+-        type = UriLinkType.fileTransfer;
+-        id = args[i + 1];
+-        i++;
+-        break;
+-      case '--view-camera':
+-        type = UriLinkType.viewCamera;
+-        id = args[i + 1];
+-        i++;
+-        break;
+-      case '--port-forward':
+-        type = UriLinkType.portForward;
+-        id = args[i + 1];
+-        i++;
+-        break;
+-      case '--rdp':
+-        type = UriLinkType.rdp;
+-        id = args[i + 1];
+-        i++;
+-        break;
+-      case '--terminal':
+-        type = UriLinkType.terminal;
+-        id = args[i + 1];
+-        i++;
+-        break;
+-      case '--terminal-admin':
+-        setEnvTerminalAdmin();
+-        type = UriLinkType.terminal;
++      }
++    } else if (arg.startsWith('--connect=')) {
++      hasConnectIntent = true;
++      type = UriLinkType.remoteDesktop;
++      id = arg.substring('--connect='.length);
++    } else if (arg.startsWith('--play=')) {
++      hasConnectIntent = true;
++      type = UriLinkType.remoteDesktop;
++      id = arg.substring('--play='.length);
++    } else if (arg == '--file-transfer') {
++      hasConnectIntent = true;
++      type = UriLinkType.fileTransfer;
++      if (i + 1 < args.length) {
+         id = args[i + 1];
+         i++;
+-        break;
+-      case '--password':
++      }
++    } else if (arg.startsWith('--file-transfer=')) {
++      hasConnectIntent = true;
++      type = UriLinkType.fileTransfer;
++      id = arg.substring('--file-transfer='.length);
++    } else if (arg == '--password') {
++      if (i + 1 < args.length) {
+         password = args[i + 1];
+         i++;
+-        break;
+-      case '--request-approval':
+-        loginMethod = 'request-approval';
+-        break;
+-      case '--switch_uuid':
++      }
++    } else if (arg.startsWith('--password=')) {
++      password = arg.substring('--password='.length);
++    } else if (arg == '--switch_uuid') {
++      if (i + 1 < args.length) {
+         switchUuid = args[i + 1];
+         i++;
+-        break;
+-      case '--relay':
+-        forceRelay = true;
+-        break;
+-      default:
+-        break;
++      }
+     }
+   }
+-  if (loginMethod == 'request-approval') {
+-    password = null;
+-  }
+-  if (type != null && id != null) {
++  if (type != null) {
++    final normalized = id != null ? normalizeDirectTarget(id) : null;
++    if (normalized == null) {
++      Future.delayed(const Duration(milliseconds: 300), () {
++        showToast(kMiniDirectTargetFormatError);
++      });
++      return false;
++    }
+     switch (type) {
+       case UriLinkType.remoteDesktop:
+         Future.delayed(Duration.zero, () {
+-          rustDeskWinManager.newRemoteDesktop(id!,
+-              loginMethod: loginMethod,
+-              password: password,
+-              switchUuid: switchUuid,
+-              forceRelay: forceRelay);
++          rustDeskWinManager.newRemoteDesktop(normalized,
++              password: password, switchUuid: switchUuid);
+         });
+-        break;
++        return true;
+       case UriLinkType.fileTransfer:
+         Future.delayed(Duration.zero, () {
+-          rustDeskWinManager.newFileTransfer(id!,
+-              loginMethod: loginMethod,
+-              password: password, forceRelay: forceRelay);
+-        });
+-        break;
+-      case UriLinkType.viewCamera:
+-        Future.delayed(Duration.zero, () {
+-          rustDeskWinManager.newViewCamera(id!,
+-              loginMethod: loginMethod,
+-              password: password, forceRelay: forceRelay);
+-        });
+-        break;
+-      case UriLinkType.portForward:
+-        Future.delayed(Duration.zero, () {
+-          rustDeskWinManager.newPortForward(id!, false,
+-              loginMethod: loginMethod,
+-              password: password, forceRelay: forceRelay);
+-        });
+-        break;
+-      case UriLinkType.rdp:
+-        Future.delayed(Duration.zero, () {
+-          rustDeskWinManager.newPortForward(id!, true,
+-              loginMethod: loginMethod,
+-              password: password, forceRelay: forceRelay);
+-        });
+-        break;
+-      case UriLinkType.terminal:
+-        Future.delayed(Duration.zero, () {
+-          rustDeskWinManager.newTerminal(id!,
+-              loginMethod: loginMethod,
+-              password: password, forceRelay: forceRelay);
++          rustDeskWinManager.newFileTransfer(normalized, password: password);
+         });
+-        break;
++        return true;
++      default:
++        return false;
+     }
+-
+-    return true;
++  }
++  if (hasConnectIntent) {
++    Future.delayed(const Duration(milliseconds: 300), () {
++      showToast(kMiniDirectTargetFormatError);
++    });
+   }
+ 
+   return false;
+@@ -2610,23 +2571,30 @@ connect(BuildContext context, String id,
+     String? connToken,
+     bool? isSharedPassword,
+     String loginMethod = ''}) async {
+-  if (id == '') return;
++  if (id.trim().isEmpty) return;
++  if (isViewCamera || isTerminal || isTcpTunneling || isRDP) {
++    return;
++  }
++  final normalized = normalizeDirectTarget(id);
++  if (normalized == null) {
++    showToast(kMiniDirectTargetFormatError);
++    return;
++  }
++  id = normalized;
++  forceRelay = false;
++  loginMethod = '';
+   if (!isDesktop || desktopType == DesktopType.main) {
+     try {
+       if (Get.isRegistered<IDTextEditingController>()) {
+         final idController = Get.find<IDTextEditingController>();
+-        idController.text = formatID(id);
++        idController.text = id;
+       }
+       if (Get.isRegistered<TextEditingController>()) {
+         final fieldTextEditingController = Get.find<TextEditingController>();
+-        fieldTextEditingController.text = formatID(id);
++        fieldTextEditingController.text = id;
+       }
+     } catch (_) {}
+   }
+-  id = id.replaceAll(' ', '');
+-  final oldId = id;
+-  id = await bind.mainHandleRelayId(id: id);
+-  forceRelay = id != oldId || forceRelay;
+   assert(!(isFileTransfer && isTcpTunneling && isRDP),
+       "more than one connect type");
+ 
+@@ -3061,7 +3029,7 @@ int versionCmp(String v1, String v2) {
+ }
+ 
+ String getWindowName({WindowType? overrideType}) {
+-  final name = bind.mainGetAppNameSync();
++  const name = kMiniClientAppName;
+   switch (overrideType ?? kWindowType) {
+     case WindowType.Main:
+       return name;
+@@ -4008,14 +3976,11 @@ setResizable(bool resizable) {
+ 
+ isOptionFixed(String key) => bind.mainIsOptionFixed(key: key);
+ 
+-bool isViewCameraMenuHidden() =>
+-    bind.mainGetBuildinOption(key: kOptionHideViewCameraMenu) == 'Y';
++bool isViewCameraMenuHidden() => true;
+ 
+-bool isTerminalMenuHidden() =>
+-    bind.mainGetBuildinOption(key: kOptionHideTerminalMenu) == 'Y';
++bool isTerminalMenuHidden() => true;
+ 
+-bool isTcpTunnelingMenuHidden() =>
+-    bind.mainGetBuildinOption(key: kOptionHideTcpTunnelingMenu) == 'Y';
++bool isTcpTunnelingMenuHidden() => true;
+ 
+ bool isChangePermanentPasswordDisabled() =>
+     bind.mainGetBuildinOption(key: kOptionDisableChangePermanentPassword) ==
+diff --git a/flutter/lib/common/widgets/connection_page_title.dart b/flutter/lib/common/widgets/connection_page_title.dart
+index ba03c26..598a04b 100644
+--- a/flutter/lib/common/widgets/connection_page_title.dart
++++ b/flutter/lib/common/widgets/connection_page_title.dart
+@@ -11,7 +11,7 @@ Widget getConnectionPageTitle(BuildContext context, bool isWeb) {
+           child: Row(
+         children: [
+           AutoSizeText(
+-            translate('Control Remote Desktop'),
++            'Direct TCP Connection',
+             maxLines: 1,
+             style: Theme.of(context)
+                 .textTheme
+@@ -20,7 +20,8 @@ Widget getConnectionPageTitle(BuildContext context, bool isWeb) {
+           ).marginOnly(right: 4),
+           Tooltip(
+             waitDuration: Duration(milliseconds: 300),
+-            message: translate(isWeb ? "web_id_input_tip" : "id_input_tip"),
++            message:
++                'Enter target IP or IP:Port (e.g. 127.0.0.1:12118, [::1]:21118; default port 21118)',
+             child: Icon(
+               Icons.help_outline_outlined,
+               size: 16,
+diff --git a/flutter/lib/common/widgets/peer_card.dart b/flutter/lib/common/widgets/peer_card.dart
+index c1e9883..06fe48a 100644
+--- a/flutter/lib/common/widgets/peer_card.dart
++++ b/flutter/lib/common/widgets/peer_card.dart
+@@ -596,12 +596,6 @@ abstract class BasePeerCard extends StatelessWidget {
+         !isTcpTunnelingMenuHidden()) {
+       menuItems.add(_rdpAction(context, peer.id));
+     }
+-    menuItems.add(MenuEntryDivider<String>());
+-    menuItems.add(_requestApprovalAction(context));
+-    // menuItems.add(await _openNewConnInOptAction(peer.id));
+-    if (!isWeb) {
+-      menuItems.add(await _forceAlwaysRelayAction(peer.id));
+-    }
+     return menuItems;
+   }
+ 
+diff --git a/flutter/lib/common/widgets/setting_widgets.dart b/flutter/lib/common/widgets/setting_widgets.dart
+index 3941ed0..50ec17c 100644
+--- a/flutter/lib/common/widgets/setting_widgets.dart
++++ b/flutter/lib/common/widgets/setting_widgets.dart
+@@ -225,11 +225,9 @@ List<(String, String)> otherDefaultSettings() {
+     ('Follow remote window focus', kOptionFollowRemoteWindow),
+     if ((isDesktop || isWebDesktop)) ('Zoom cursor', kOptionZoomCursor),
+     ('Show quality monitor', kOptionShowQualityMonitor),
+-    ('Mute', kOptionDisableAudio),
+     if (isDesktop) ('Enable file copy and paste', kOptionEnableFileCopyPaste),
+     ('Disable clipboard', kOptionDisableClipboard),
+     ('Lock after session end', kOptionLockAfterSessionEnd),
+-    ('Privacy mode', kOptionPrivacyMode),
+     ('True color (4:4:4)', kOptionI444),
+     ('Reverse mouse wheel', kKeyReverseMouseWheel),
+     ('swap-left-right-mouse', kOptionSwapLeftRightMouse),
+@@ -243,11 +241,6 @@ List<(String, String)> otherDefaultSettings() {
+         'Use all my displays for the remote session',
+         kKeyUseAllMyDisplaysForTheRemoteSession
+       ),
+-    ('Keep terminal sessions on disconnect', kOptionTerminalPersistent),
+-    (
+-      'Allow terminal apps to copy to clipboard',
+-      kOptionAllowTerminalClipboardWrite
+-    ),
+   ];
+ 
+   return v;
+diff --git a/flutter/lib/common/widgets/toolbar.dart b/flutter/lib/common/widgets/toolbar.dart
+index 44b8f28..d72a023 100644
+--- a/flutter/lib/common/widgets/toolbar.dart
++++ b/flutter/lib/common/widgets/toolbar.dart
+@@ -599,53 +599,6 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+           child: Text(translate('Transfer file')),
+           onPressed: () => connectWithToken(isFileTransfer: true)),
+     );
+-    if (bind.mainGetBuildinOption(key: kOptionHideToolbarViewCamera) != 'Y' &&
+-        !isViewCameraMenuHidden()) {
+-      v.add(
+-        TTextMenu(
+-            child: Text(translate('View camera')),
+-            onPressed: () => connectWithToken(isViewCamera: true)),
+-      );
+-    }
+-    if (bind.mainGetBuildinOption(key: kOptionHideToolbarTerminal) != 'Y' &&
+-        !isTerminalMenuHidden()) {
+-      v.add(
+-        TTextMenu(
+-            child: Text('${translate('Terminal')} (beta)'),
+-            onPressed: () => connectWithToken(isTerminal: true)),
+-      );
+-    }
+-    if (bind.mainGetBuildinOption(key: kOptionHideToolbarTcpTunneling) != 'Y' &&
+-        !isTcpTunnelingMenuHidden()) {
+-      v.add(
+-        TTextMenu(
+-            child: Text(translate('TCP tunneling')),
+-            onPressed: () => connectWithToken(isTcpTunneling: true)),
+-      );
+-    }
+-  }
+-  // note
+-  if (isDefaultConn && !bind.isDisableAccount()) {
+-    v.add(
+-      TTextMenu(
+-          child: Text(translate('Note')),
+-          onPressed: () async {
+-            bool isLogin =
+-                bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+-            if (!isLogin) {
+-              final res = await loginDialog();
+-              if (res != true) return;
+-              // Desktop: send message to main window to refresh login status
+-              // Web: login is required before connection, so no need to refresh
+-              // Mobile: same isolate, no need to send message
+-              if (isDesktop) {
+-                rustDeskWinManager.call(
+-                    WindowType.Main, kWindowRefreshCurrentUser, "");
+-              }
+-            }
+-            showAuditDialog(ffi);
+-          }),
+-    );
+   }
+   // divider
+   if (isDefaultConn && (isDesktop || isWebDesktop)) {
+@@ -704,20 +657,6 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+         },
+         actionId: kShortcutActionToggleBlockInput));
+   }
+-  // switchSides
+-  if (isDefaultConn &&
+-      isDesktop &&
+-      ffiModel.keyboard &&
+-      pi.platform != kPeerPlatformAndroid &&
+-      versionCmp(pi.version, '1.2.0') >= 0 &&
+-      bind.mainGetBuildinOption(key: kOptionHideToolbarSwitchSides) != 'Y' &&
+-      bind.peerGetSessionsCount(id: id, connType: ffi.connType.index) == 1) {
+-    v.add(TTextMenu(
+-        child: Text(translate('Switch Sides')),
+-        onPressed: () =>
+-            showConfirmSwitchSidesDialog(sessionId, id, ffi.dialogManager),
+-        actionId: kShortcutActionSwitchSides));
+-  }
+   // refresh
+   if (pi.version.isNotEmpty) {
+     v.add(TTextMenu(
+@@ -726,29 +665,6 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       actionId: kShortcutActionRefresh,
+     ));
+   }
+-  // record
+-  if (!(isDesktop || isWeb) &&
+-      bind.mainGetLocalOption(key: kOptionHideRecordingButton) != 'Y' &&
+-      (ffi.recordingModel.start || (perms["recording"] != false))) {
+-    v.add(TTextMenu(
+-        child: Row(
+-          children: [
+-            Text(translate(ffi.recordingModel.start
+-                ? 'Stop session recording'
+-                : 'Start session recording')),
+-            Padding(
+-              padding: EdgeInsets.only(left: 12),
+-              child: Icon(
+-                  ffi.recordingModel.start
+-                      ? Icons.pause_circle_filled
+-                      : Icons.videocam_outlined,
+-                  color: MyTheme.accent),
+-            )
+-          ],
+-        ),
+-        onPressed: () => ffi.recordingModel.toggle(),
+-        actionId: kShortcutActionToggleRecording));
+-  }
+ 
+   // to-do:
+   // 1. Web desktop
+@@ -1088,20 +1004,6 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
+         ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+       },
+       child: Text(translate('Show quality monitor'))));
+-  // mute
+-  if (isDefaultConn && perms['audio'] != false) {
+-    final option = 'disable-audio';
+-    final value =
+-        bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
+-    v.add(TToggleMenu(
+-        value: value,
+-        actionId: kShortcutActionToggleMute,
+-        onChanged: (value) {
+-          if (value == null) return;
+-          bind.sessionToggleOption(sessionId: sessionId, value: option);
+-        },
+-        child: Text(translate('Mute'))));
+-  }
+   // file copy and paste
+   // If the version is less than 1.2.4, file copy and paste is supported on Windows only.
+   final isSupportIfPeer_1_2_3 = versionCmp(pi.version, '1.2.4') < 0 &&
+diff --git a/flutter/lib/desktop/pages/connection_page.dart b/flutter/lib/desktop/pages/connection_page.dart
+index 8863cf1..437be03 100644
+--- a/flutter/lib/desktop/pages/connection_page.dart
++++ b/flutter/lib/desktop/pages/connection_page.dart
+@@ -1,6 +1,7 @@
+ // main window right pane
+ 
+ import 'package:flutter_hbb/utils/mini_links.dart';
++import 'package:flutter_hbb/utils/mini_direct.dart';
+ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:math';
+@@ -215,6 +216,7 @@ class _ConnectionPageState extends State<ConnectionPage>
+   Iterable<Peer> _autocompleteOpts = [];
+ 
+   final _menuOpen = false.obs;
++  String? _directTargetError;
+ 
+   @override
+   void initState() {
+@@ -303,7 +305,7 @@ class _ConnectionPageState extends State<ConnectionPage>
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final isOutgoingOnly = bind.isOutgoingOnly();
++    // Pure viewer client: omit local ID/Relay OnlineStatusWidget bar.
+     return Column(
+       children: [
+         Expanded(
+@@ -319,25 +321,32 @@ class _ConnectionPageState extends State<ConnectionPage>
+             Expanded(child: PeerTabPage()),
+           ],
+         ).paddingOnly(left: 12.0)),
+-        if (!isOutgoingOnly) const Divider(height: 1),
+-        if (!isOutgoingOnly) OnlineStatusWidget()
+       ],
+     );
+   }
+ 
+   /// Callback for the connect button.
+-  /// Connects to the selected peer.
++  /// Connects to the selected peer via direct TCP IP / IP:Port.
+   void onConnect(
+       {bool isFileTransfer = false,
+       bool isViewCamera = false,
+       bool isTerminal = false,
+       bool isTcpTunneling = false}) {
+-    var id = _idController.id;
+-    connect(context, id,
+-        isFileTransfer: isFileTransfer,
+-        isViewCamera: isViewCamera,
+-        isTerminal: isTerminal,
+-        isTcpTunneling: isTcpTunneling);
++    final normalized = normalizeDirectTarget(_idEditingController.text);
++    if (normalized == null) {
++      setState(() {
++        _directTargetError = kMiniDirectTargetFormatError;
++      });
++      return;
++    }
++    if (_directTargetError != null) {
++      setState(() {
++        _directTargetError = null;
++      });
++    }
++    _idController.text = normalized;
++    _idEditingController.text = normalized;
++    connect(context, normalized, isFileTransfer: isFileTransfer);
+   }
+ 
+   MenuEntrySubMenu<String> _requestApprovalMenu(BuildContext context) {
+@@ -467,13 +476,19 @@ class _ConnectionPageState extends State<ConnectionPage>
+                               counterText: '',
+                               hintText: _idInputFocused.value
+                                   ? null
+-                                  : translate('Enter Remote ID'),
++                                  : '$kMiniDirectTargetHint (default :$kMiniDefaultDirectPort)',
++                              errorText: _directTargetError,
++                              errorMaxLines: 2,
+                               contentPadding: const EdgeInsets.symmetric(
+                                   horizontal: 15, vertical: 13)),
+                           controller: fieldTextEditingController,
+-                          inputFormatters: [IDTextInputFormatter()],
+                           onChanged: (v) {
+-                            _idController.id = v;
++                            _idController.text = v;
++                            if (_directTargetError != null) {
++                              setState(() {
++                                _directTargetError = null;
++                              });
++                            }
+                           },
+                           onSubmitted: (_) {
+                             onConnect();
+@@ -597,24 +612,6 @@ class _ConnectionPageState extends State<ConnectionPage>
+                                       'Transfer file',
+                                       () => onConnect(isFileTransfer: true)
+                                     ),
+-                                    if (!isViewCameraMenuHidden())
+-                                      (
+-                                        'View camera',
+-                                        () => onConnect(isViewCamera: true)
+-                                      ),
+-                                    if (!isTerminalMenuHidden())
+-                                      (
+-                                        '${translate('Terminal')} (beta)',
+-                                        () => onConnect(isTerminal: true)
+-                                      ),
+-                                    // `connect` routes this through the
+-                                    // desktop path only; the peer card gates
+-                                    // it the same way.
+-                                    if (isDesktop && !isTcpTunnelingMenuHidden())
+-                                      (
+-                                        'TCP tunneling',
+-                                        () => onConnect(isTcpTunneling: true)
+-                                      ),
+                                   ]
+                                       .map<MenuEntryBase<String>>(
+                                           (e) => MenuEntryButton<String>(
+@@ -629,10 +626,6 @@ class _ConnectionPageState extends State<ConnectionPage>
+                                                     kDesktopMenuPadding.left),
+                                             dismissOnClicked: true,
+                                           ))
+-                                      .followedBy([
+-                                        MenuEntryDivider<String>(),
+-                                        _requestApprovalMenu(context),
+-                                      ])
+                                       .map((e) => e.build(
+                                           context,
+                                           const MenuConfig(
+diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desktop/pages/desktop_home_page.dart
+index 2d55b58..84a9dd3 100644
+--- a/flutter/lib/desktop/pages/desktop_home_page.dart
++++ b/flutter/lib/desktop/pages/desktop_home_page.dart
+@@ -42,7 +42,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+   bool get wantKeepAlive => true;
+   var systemError = '';
+   StreamSubscription? _uniLinksSubscription;
+-  var svcStopped = false.obs;
++  var svcStopped = true.obs;
+   var watchIsCanScreenRecording = false;
+   var watchIsProcessTrust = false;
+   var watchIsInputMonitoring = false;
+@@ -58,16 +58,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+   @override
+   Widget build(BuildContext context) {
+     super.build(context);
+-    final isIncomingOnly = bind.isIncomingOnly();
+-    return _buildBlock(
+-        child: Row(
+-      crossAxisAlignment: CrossAxisAlignment.start,
+-      children: [
+-        buildLeftPane(context),
+-        if (!isIncomingOnly) const VerticalDivider(width: 1),
+-        if (!isIncomingOnly) Expanded(child: buildRightPane(context)),
+-      ],
+-    ));
++    // Pure viewer client: hide local host ID/password/service pane completely.
++    return _buildBlock(child: buildRightPane(context));
+   }
+ 
+   Widget _buildBlock({required Widget child}) {
+@@ -690,55 +682,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+   @override
+   void initState() {
+     super.initState();
+-    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+-      await gFFI.serverModel.fetchID();
+-      final error = await bind.mainGetError();
+-      if (systemError != error) {
+-        systemError = error;
+-        setState(() {});
+-      }
+-      final v = await mainGetBoolOption(kOptionStopService);
+-      if (v != svcStopped.value) {
+-        svcStopped.value = v;
+-        setState(() {});
+-      }
+-      if (watchIsCanScreenRecording) {
+-        if (bind.mainIsCanScreenRecording(prompt: false)) {
+-          watchIsCanScreenRecording = false;
+-          setState(() {});
+-        }
+-      }
+-      if (watchIsProcessTrust) {
+-        if (bind.mainIsProcessTrusted(prompt: false)) {
+-          watchIsProcessTrust = false;
+-          setState(() {});
+-        }
+-      }
+-      if (watchIsInputMonitoring) {
+-        if (bind.mainIsCanInputMonitoring(prompt: false)) {
+-          watchIsInputMonitoring = false;
+-          // Do not notify for now.
+-          // Monitoring may not take effect until the process is restarted.
+-          // rustDeskWinManager.call(
+-          //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
+-          setState(() {});
+-        }
+-      }
+-      if (watchIsCanRecordAudio) {
+-        if (isMacOS) {
+-          Future.microtask(() async {
+-            if ((await osxCanRecordAudio() ==
+-                PermissionAuthorizeType.authorized)) {
+-              watchIsCanRecordAudio = false;
+-              setState(() {});
+-            }
+-          });
+-        } else {
+-          watchIsCanRecordAudio = false;
+-          setState(() {});
+-        }
+-      }
+-    });
++    // Pure viewer client: do not poll local server ID, service status, or host permissions.
+     Get.put<RxBool>(svcStopped, tag: 'stop-service');
+     rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+ 
+diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/desktop/pages/desktop_setting_page.dart
+index 4636f2b..edde68c 100644
+--- a/flutter/lib/desktop/pages/desktop_setting_page.dart
++++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
+@@ -63,22 +63,8 @@ enum SettingsTabKey {
+ class DesktopSettingPage extends StatefulWidget {
+   final SettingsTabKey initialTabkey;
+   static final List<SettingsTabKey> tabKeys = [
+-    if (bind.mainGetBuildinOption(key: kOptionHideGeneralSetting) != 'Y')
+-      SettingsTabKey.general,
+-    if (!isWeb &&
+-        !bind.isOutgoingOnly() &&
+-        !bind.isDisableSettings() &&
+-        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
+-      SettingsTabKey.safety,
+-    if (!bind.isDisableSettings() &&
+-        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
+-      SettingsTabKey.network,
+-    if (!bind.isIncomingOnly()) SettingsTabKey.display,
+-    if (!bind.isDisableAccount()) SettingsTabKey.account,
+-    if (isWindows &&
+-        !bind.isDisableSettings() &&
+-        bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
+-      SettingsTabKey.printer,
++    SettingsTabKey.general,
++    SettingsTabKey.display,
+     SettingsTabKey.about,
+   ];
+ 
+@@ -414,15 +400,12 @@ class _GeneralState extends State<_General> {
+     return ListView(
+       controller: scrollController,
+       children: [
+-        if (!isWeb) service(),
+         theme(),
+         _Card(title: 'Language', children: [language()]),
+         if (!isWeb) hwcodec(),
+-        if (!isWeb) audio(context),
+-        if (!isWeb) record(context),
+         if (!isWeb) WaylandCard(),
+         other(),
+-        if (!bind.isIncomingOnly()) keyboardShortcuts(),
++        keyboardShortcuts(),
+       ],
+     ).marginOnly(bottom: _kListViewBottomMargin);
+   }
+@@ -522,9 +505,6 @@ class _GeneralState extends State<_General> {
+ 
+   Widget other() {
+     final incomingOnly = bind.isIncomingOnly();
+-    final outgoingOnly = bind.isOutgoingOnly();
+-    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
+-    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
+     final children = <Widget>[
+       if (!isWeb && isWindows && !incomingOnly)
+         _OptionCheckBox(
+@@ -548,8 +528,6 @@ class _GeneralState extends State<_General> {
+             reloadAllWindows();
+           },
+         ),
+-      if (!isWeb && !outgoingOnly)
+-        _OptionCheckBox(context, 'Adaptive bitrate', kOptionEnableAbr),
+       if (!isWeb) wallpaper(),
+       if (!isWeb && !incomingOnly) ...[
+         _OptionCheckBox(
+@@ -558,15 +536,6 @@ class _GeneralState extends State<_General> {
+           kOptionOpenNewConnInTabs,
+           isServer: false,
+         ),
+-        Tooltip(
+-          message: translate('port-forward-mux-tip'),
+-          child: _OptionCheckBox(
+-            context,
+-            'Reuse one connection for port forwarding',
+-            kOptionEnablePortForwardMux,
+-            isServer: false,
+-          ),
+-        ),
+         // though this is related to GUI, but opengl problem affects all users, so put in config rather than local
+         if (isLinux)
+           Tooltip(
+@@ -600,47 +569,6 @@ class _GeneralState extends State<_General> {
+             ),
+           ),
+       ],
+-      if (!isWeb && !bind.isCustomClient())
+-        _OptionCheckBox(
+-          context,
+-          'Check for software update on startup',
+-          kOptionEnableCheckUpdate,
+-          isServer: false,
+-        ),
+-      if (showAutoUpdate)
+-        _OptionCheckBox(
+-          context,
+-          'Auto update',
+-          kOptionAllowAutoUpdate,
+-          isServer: true,
+-        ),
+-      if (isWindows && !outgoingOnly)
+-        _OptionCheckBox(
+-          context,
+-          'Capture screen using DirectX',
+-          kOptionDirectxCapture,
+-        ),
+-      if (!isWeb && !incomingOnly) ...[
+-        _OptionCheckBox(
+-          context,
+-          'Enable TCP hole punching',
+-          kOptionEnableTcpPunch,
+-          isServer: false,
+-        ),
+-        _OptionCheckBox(
+-          context,
+-          'Enable UDP hole punching',
+-          kOptionEnableUdpPunch,
+-          isServer: false,
+-        ),
+-        _OptionCheckBox(
+-          context,
+-          'Enable IPv6 P2P connection',
+-          kOptionEnableIpv6Punch,
+-          isServer: false,
+-        ),
+-      ],
+-      if (!incomingOnly) ...webrtcOptions(context),
+       if (!isWeb && !incomingOnly)
+         Tooltip(
+           message: translate('sync-clipboard-between-sessions-tip'),
+@@ -662,22 +590,6 @@ class _GeneralState extends State<_General> {
+         isServer: false,
+       ));
+     }
+-
+-    if (!bind.isDisableAccount()) {
+-      children.add(_OptionCheckBox(
+-        context,
+-        'note-at-conn-end-tip',
+-        kOptionAllowAskForNoteAtEndOfConnection,
+-        isServer: false,
+-        optSetter: (key, value) async {
+-          if (value && !gFFI.userModel.isLogin) {
+-            final res = await loginDialog();
+-            if (res != true) return;
+-          }
+-          await mainSetLocalBoolOption(key, value);
+-        },
+-      ));
+-    }
+     children.add(_OptionCheckBox(
+       context,
+       'Show monitor switch button on the main toolbar',
+@@ -2039,7 +1951,6 @@ class _DisplayState extends State<_Display> {
+       codec(context),
+       if (isDesktop) trackpadSpeed(context),
+       if (shouldShowKeyboardModeSetting()) keyboardMode(),
+-      if (!isWeb) privacyModeImpl(context),
+       other(context),
+     ]).marginOnly(bottom: _kListViewBottomMargin);
+   }
+@@ -2635,12 +2546,10 @@ class _AboutState extends State<_About> {
+       final version = data['version'].toString();
+       final buildDate = data['buildDate'].toString();
+       final fingerprint = data['fingerprint'].toString();
+-      final myId = data['myId'].toString();
+-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
+       final scrollController = ScrollController();
+       return SingleChildScrollView(
+         controller: scrollController,
+-        child: _Card(title: translate('About RustDesk'), children: [
++        child: _Card(title: 'About RustDesk Mini Client', children: [
+           Column(
+             crossAxisAlignment: CrossAxisAlignment.start,
+             children: [
+@@ -2657,25 +2566,6 @@ class _AboutState extends State<_About> {
+                 SelectionArea(
+                     child: Text('${translate('Fingerprint')}: $fingerprint')
+                         .marginSymmetric(vertical: 4.0)),
+-              SelectionArea(
+-                  child: Text('${translate('ID')}: $myId')
+-                      .marginSymmetric(vertical: 4.0)),
+-              InkWell(
+-                  onTap: () {
+-                    launchUrlString('/privacy.html');
+-                  },
+-                  child: Text(
+-                    translate('Privacy Statement'),
+-                    style: linkStyle,
+-                  ).marginSymmetric(vertical: 4.0)),
+-              InkWell(
+-                  onTap: () {
+-                    launchUrlString('');
+-                  },
+-                  child: Text(
+-                    translate('Website'),
+-                    style: linkStyle,
+-                  ).marginSymmetric(vertical: 4.0)),
+               Container(
+                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                 padding:
+diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
+index 725be58..2f5b1d0 100644
+--- a/flutter/lib/desktop/widgets/remote_toolbar.dart
++++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
+@@ -851,11 +851,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+             'Y') {
+       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
+     }
+-    toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+-    if (!isWeb) {
+-      toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+-    }
+-    if (!isWeb) toolbarItems.add(_RecordMenu());
++    // Pure viewer client: chat, voice call/audio, and recording are trimmed.
+     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
+     final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
+     // innerAxis: how the toolbar icons themselves flow.
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+index 09250a8..aef5d02 100644
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -99,13 +99,10 @@ Future<void> main(List<String> args) async {
+       default:
+         break;
+     }
+-  } else if (args.isNotEmpty && args.first == '--cm') {
+-    debugPrint("--cm started");
+-    desktopType = DesktopType.cm;
+-    await windowManager.ensureInitialized();
+-    runConnectionManagerScreen();
+-  } else if (args.contains('--install')) {
+-    runInstallPage();
++  } else if (args.isNotEmpty &&
++      (args.first == '--cm' || args.contains('--install'))) {
++    // Pure viewer client: ignore host connection-manager and install modes.
++    exit(0);
+   } else {
+     desktopType = DesktopType.main;
+     await windowManager.ensureInitialized();
+@@ -113,7 +110,7 @@ Future<void> main(List<String> args) async {
+     if (isMacOS) {
+       disableWindowMovable(kWindowId);
+     }
+-    runMainApp(true);
++    runMainApp(false);
+   }
+ }
+ 
+@@ -131,16 +128,8 @@ Future<void> initEnv(String appType) async {
+ }
+ 
+ void runMainApp(bool startService) async {
+-  // register uni links
++  // Pure viewer client: never start local host service, update checks, or cloud sync.
+   await initEnv(kAppTypeMain);
+-  checkUpdate();
+-  // trigger connection status updater
+-  await bind.mainCheckConnectStatus();
+-  if (startService) {
+-    gFFI.serverModel.startService();
+-  }
+-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+-  gFFI.userModel.refreshCurrentUser();
+   runApp(App());
+ 
+   bool? alwaysOnTop;
+diff --git a/flutter/lib/models/peer_tab_model.dart b/flutter/lib/models/peer_tab_model.dart
+index e5fa7fb..3a0f832 100644
+--- a/flutter/lib/models/peer_tab_model.dart
++++ b/flutter/lib/models/peer_tab_model.dart
+@@ -40,9 +40,9 @@ class PeerTabModel with ChangeNotifier {
+   List<bool> isEnabled = List.from([
+     true,
+     true,
+-    !isWeb && bind.mainGetLocalOption(key: "disable-discovery-panel") != "Y",
+-    !(bind.isDisableAb() || bind.isDisableAccount()),
+-    !(bind.isDisableGroupPanel() || bind.isDisableAccount()),
++    false,
++    false,
++    false,
+   ]);
+   final List<bool> _isVisible = List.filled(maxTabCount, true, growable: false);
+   List<bool> get isVisibleEnabled => () {
+diff --git a/flutter/lib/models/server_model.dart b/flutter/lib/models/server_model.dart
+index 3e99be9..01668bf 100644
+--- a/flutter/lib/models/server_model.dart
++++ b/flutter/lib/models/server_model.dart
+@@ -440,6 +440,10 @@ class ServerModel with ChangeNotifier {
+ 
+   /// Start the screen sharing service.
+   Future<void> startService() async {
++    if (isDesktop) {
++      // Pure viewer client: never start any local host service on desktop.
++      return;
++    }
+     _isStart = true;
+     notifyListeners();
+     parent.target?.ffiModel.updateEventListener(parent.target!.sessionId, "");
+diff --git a/flutter/lib/utils/mini_direct.dart b/flutter/lib/utils/mini_direct.dart
+new file mode 100644
+index 0000000..849d467
+--- /dev/null
++++ b/flutter/lib/utils/mini_direct.dart
+@@ -0,0 +1,76 @@
++import 'dart:io';
++
++const String kMiniClientAppName = 'RustDesk Mini Client';
++const int kMiniDefaultDirectPort = 21118;
++const String kMiniDirectTargetHint = '127.0.0.1:12118';
++const String kMiniDirectTargetFormatError =
++    'Invalid target address. Use IP or IP:Port (e.g. 127.0.0.1:12118 or [::1]:21118; default port 21118).';
++
++/// Normalizes and validates a direct TCP target:
++/// - IPv4 (`127.0.0.1` -> `127.0.0.1:21118`)
++/// - IPv4:Port (`127.0.0.1:12118` -> `127.0.0.1:12118`)
++/// - IPv6 (`::1` / `[::1]` -> `[::1]:21118`)
++/// - [IPv6]:Port (`[::1]:12118` -> `[::1]:12118`)
++///
++/// Returns `null` for non-IP strings (such as public RustDesk IDs or domains)
++/// or out-of-range ports.
++String? normalizeDirectTarget(String raw) {
++  final trimmed = raw.trim();
++  if (trimmed.isEmpty) {
++    return null;
++  }
++
++  if (trimmed.startsWith('[')) {
++    final closeIdx = trimmed.indexOf(']');
++    if (closeIdx <= 1) {
++      return null;
++    }
++    final host = trimmed.substring(1, closeIdx);
++    final addr = InternetAddress.tryParse(host);
++    if (addr == null || addr.type != InternetAddressType.IPv6) {
++      return null;
++    }
++    final rest = trimmed.substring(closeIdx + 1);
++    if (rest.isEmpty) {
++      return '[$host]:$kMiniDefaultDirectPort';
++    }
++    if (!rest.startsWith(':')) {
++      return null;
++    }
++    final port = int.tryParse(rest.substring(1));
++    if (port == null || port < 1 || port > 65535) {
++      return null;
++    }
++    return '[$host]:$port';
++  }
++
++  final firstColon = trimmed.indexOf(':');
++  if (firstColon >= 0) {
++    final lastColon = trimmed.lastIndexOf(':');
++    if (firstColon != lastColon) {
++      // Bare IPv6 without port.
++      final addr = InternetAddress.tryParse(trimmed);
++      if (addr == null || addr.type != InternetAddressType.IPv6) {
++        return null;
++      }
++      return '[$trimmed]:$kMiniDefaultDirectPort';
++    }
++    final host = trimmed.substring(0, firstColon);
++    final portStr = trimmed.substring(firstColon + 1);
++    final addr = InternetAddress.tryParse(host);
++    if (addr == null || addr.type != InternetAddressType.IPv4) {
++      return null;
++    }
++    final port = int.tryParse(portStr);
++    if (port == null || port < 1 || port > 65535) {
++      return null;
++    }
++    return '$host:$port';
++  }
++
++  final addr = InternetAddress.tryParse(trimmed);
++  if (addr == null || addr.type != InternetAddressType.IPv4) {
++    return null;
++  }
++  return '$trimmed:$kMiniDefaultDirectPort';
++}
+diff --git a/flutter/windows/CMakeLists.txt b/flutter/windows/CMakeLists.txt
+index 926941b..c20f6fd 100644
+--- a/flutter/windows/CMakeLists.txt
++++ b/flutter/windows/CMakeLists.txt
+@@ -4,7 +4,7 @@ project(rustdesk LANGUAGES CXX)
+ 
+ # The name of the executable created for the application. Change this to change
+ # the on-disk name of your application.
+-set(BINARY_NAME "rustdesk")
++set(BINARY_NAME "rustdesk-mini-client")
+ 
+ # Explicitly opt into modern CMake behaviors to avoid warnings with recent
+ # versions of CMake.
+diff --git a/flutter/windows/runner/Runner.rc b/flutter/windows/runner/Runner.rc
+index 88d1854..50ca505 100644
+--- a/flutter/windows/runner/Runner.rc
++++ b/flutter/windows/runner/Runner.rc
+@@ -90,12 +90,12 @@ BEGIN
+         BLOCK "040904e4"
+         BEGIN
+             VALUE "CompanyName", "Purslane Tech Pte. Ltd." "\0"
+-            VALUE "FileDescription", "RustDesk Remote Desktop" "\0"
++            VALUE "FileDescription", "RustDesk Mini Client" "\0"
+             VALUE "FileVersion", VERSION_AS_STRING "\0"
+-            VALUE "InternalName", "rustdesk" "\0"
++            VALUE "InternalName", "rustdesk-mini-client" "\0"
+             VALUE "LegalCopyright", "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved." "\0"
+-            VALUE "OriginalFilename", "rustdesk.exe" "\0"
+-            VALUE "ProductName", "RustDesk" "\0"
++            VALUE "OriginalFilename", "rustdesk-mini-client.exe" "\0"
++            VALUE "ProductName", "RustDesk Mini Client" "\0"
+             VALUE "ProductVersion", VERSION_AS_STRING "\0"
+         END
+     END
+diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
+index 4ac6b99..00f2d86 100644
+--- a/flutter/windows/runner/main.cpp
++++ b/flutter/windows/runner/main.cpp
+@@ -16,17 +16,15 @@ typedef char** (*FUNC_RUSTDESK_CORE_MAIN)(int*);
+ typedef void (*FUNC_RUSTDESK_FREE_ARGS)( char**, int);
+ typedef int (*FUNC_RUSTDESK_GET_APP_NAME)(wchar_t*, int);
+ typedef int (*FUNC_RUSTDESK_IS_DISABLE_INSTALLATION)();
+-/// Note: `--server`, `--service` are already handled in [core_main.rs].
+-const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
++/// Pure viewer client: no --install or --cm multi-instance whitelist.
++const std::vector<std::string> parameters_white_list = {};
+ 
+ const wchar_t* getWindowClassName();
+ 
+ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+                       _In_ wchar_t *command_line, _In_ int show_command)
+ {
+-  if (auto result = service_control::HandleCommand(command_line)) {
+-    return static_cast<int>(*result);
+-  }
++  // Pure viewer client: never execute host service control commands.
+   HINSTANCE hInstance = LoadLibraryA("librustdesk.dll");
+   if (!hInstance)
+   {
+@@ -84,7 +82,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+         command_line_arguments.end());
+   }
+ 
+-  std::wstring app_name = L"RustDesk";
++  std::wstring app_name = L"RustDesk Mini Client";
+   FUNC_RUSTDESK_GET_APP_NAME get_rustdesk_app_name = (FUNC_RUSTDESK_GET_APP_NAME)GetProcAddress(hInstance, "get_rustdesk_app_name");
+   if (get_rustdesk_app_name) {
+     wchar_t app_name_buffer[512] = {0};
+diff --git a/src/flutter.rs b/src/flutter.rs
+index 2f4efad..2658a7f 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -105,6 +105,112 @@ fn load_plugin_in_app_path(dll_name: &str) -> Result<Library, LibError> {
+     }
+ }
+ 
++pub(crate) const MINI_CLIENT_APP_NAME: &str = "RustDesk Mini Client";
++
++#[cfg(windows)]
++fn parse_client_direct_invoke_uri(args: &[String]) -> Option<String> {
++    let mut authority: Option<&str> = None;
++    let mut target: Option<String> = None;
++    let mut password: Option<String> = None;
++    let mut idx = 0;
++    while idx < args.len() {
++        let arg = args[idx].as_str();
++        if arg == "--connect" || arg == "--play" {
++            authority = Some("connect");
++            if idx + 1 < args.len() {
++                target = Some(args[idx + 1].clone());
++                idx += 1;
++            }
++        } else if let Some(val) = arg.strip_prefix("--connect=") {
++            authority = Some("connect");
++            target = Some(val.to_string());
++        } else if arg == "--file-transfer" {
++            authority = Some("file-transfer");
++            if idx + 1 < args.len() {
++                target = Some(args[idx + 1].clone());
++                idx += 1;
++            }
++        } else if let Some(val) = arg.strip_prefix("--file-transfer=") {
++            authority = Some("file-transfer");
++            target = Some(val.to_string());
++        } else if arg == "--password" {
++            if idx + 1 < args.len() {
++                password = Some(args[idx + 1].clone());
++                idx += 1;
++            }
++        } else if let Some(val) = arg.strip_prefix("--password=") {
++            password = Some(val.to_string());
++        }
++        idx += 1;
++    }
++    let authority = authority?;
++    let target = target.filter(|s| !s.trim().is_empty())?;
++    let query = match password {
++        Some(pwd) if !pwd.is_empty() => format!("?password={pwd}"),
++        _ => String::new(),
++    };
++    Some(format!(
++        "{}{}/{}{}",
++        crate::get_uri_prefix(),
++        authority,
++        target.trim(),
++        query
++    ))
++}
++
++/// Minimal client-only entry point for the Flutter viewer.
++/// Never starts any local host/server TCP listener, tray daemon, or system service.
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++fn flutter_client_core_main() -> Option<Vec<String>> {
++    if !crate::common::global_init() {
++        return None;
++    }
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if let Some(first) = args.first() {
++        if first == "--version" {
++            println!("{}", crate::VERSION);
++            return None;
++        } else if first == "--build-date" {
++            println!("{}", crate::BUILD_DATE);
++            return None;
++        }
++    }
++    // Reject host/service/install/tray modes in the pure viewer client.
++    if args.iter().any(|a| {
++        matches!(
++            a.as_str(),
++            "--server" | "--service" | "--tray" | "--install" | "--uninstall" | "--cm"
++        )
++    }) {
++        return None;
++    }
++    hbb_common::init_log(false, "client");
++    #[cfg(windows)]
++    {
++        if args
++            .iter()
++            .any(|a| a == "--connect" || a.starts_with("--connect="))
++        {
++            base::platform::windows::start_cpu_performance_monitor();
++        }
++        if let Some(uni_link) = parse_client_direct_invoke_uri(&args) {
++            use winapi::um::winuser::WM_USER;
++            let dispatched = crate::platform::send_message_to_hnwd(
++                &crate::platform::FLUTTER_RUNNER_WIN32_WINDOW_CLASS,
++                MINI_CLIENT_APP_NAME,
++                (WM_USER + 2) as _,
++                uni_link.as_str(),
++                false,
++            );
++            if dispatched {
++                return None;
++            }
++        }
++        hbb_common::config::PeerConfig::preload_peers();
++    }
++    Some(Vec::new())
++}
++
+ /// FFI for rustdesk core's main entry.
+ /// Return true if the app should continue running with UI(possibly Flutter), false if the app should exit.
+ /// On macOS, command-only paths exit here because the Swift caller ignores
+@@ -123,14 +229,8 @@ pub extern "C" fn rustdesk_core_main() -> bool {
+         }
+     }
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-    match crate::core_main::core_main() {
+-        Some(crate::core_main::CoreMainAction::StartUi(_)) => return true,
+-        Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
+-            eprintln!("Command failed: {err}");
+-            log::error!("Command failed: {err}");
+-            #[cfg(target_os = "macos")]
+-            std::process::exit(CORE_MAIN_EXIT_FAILURE);
+-        }
++    match flutter_client_core_main() {
++        Some(_) => return true,
+         None => {
+             #[cfg(target_os = "macos")]
+             std::process::exit(CORE_MAIN_EXIT_SUCCESS);
+@@ -152,14 +252,8 @@ pub extern "C" fn rustdesk_core_main_args(args_len: *mut c_int) -> *mut *mut c_c
+     unsafe { std::ptr::write(args_len, 0) };
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     {
+-        match crate::core_main::core_main() {
+-            Some(crate::core_main::CoreMainAction::StartUi(args)) => {
+-                return rust_args_to_c_args(args, args_len);
+-            }
+-            Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
+-                log::error!("Command failed: {err}");
+-            }
+-            None => {}
++        if let Some(args) = flutter_client_core_main() {
++            return rust_args_to_c_args(args, args_len);
+         }
+         return std::ptr::null_mut() as _;
+     }
+@@ -226,7 +320,7 @@ pub unsafe extern "C" fn free_c_args(ptr: *mut *mut c_char, len: c_int) {
+ #[cfg(windows)]
+ #[no_mangle]
+ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {
+-    let name = crate::platform::wide_string(&crate::get_app_name());
++    let name = crate::platform::wide_string(MINI_CLIENT_APP_NAME);
+     if length > name.len() as i32 {
+         std::ptr::copy_nonoverlapping(name.as_ptr(), buffer, name.len());
+         return 0;
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index c0831f1..9c304f9 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -1146,11 +1146,11 @@ pub fn main_get_socks() -> Vec<String> {
+ }
+ 
+ pub fn main_get_app_name() -> String {
+-    get_app_name()
++    crate::flutter::MINI_CLIENT_APP_NAME.to_string()
+ }
+ 
+ pub fn main_get_app_name_sync() -> SyncReturn<String> {
+-    SyncReturn(get_app_name())
++    SyncReturn(crate::flutter::MINI_CLIENT_APP_NAME.to_string())
+ }
+ 
+ pub fn main_uri_prefix_sync() -> SyncReturn<String> {
+@@ -1183,31 +1183,19 @@ pub fn main_get_lan_peers() -> String {
+ }
+ 
+ pub fn main_get_connect_status() -> String {
+-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-    {
+-        serde_json::to_string(&get_connect_status()).unwrap_or("".to_string())
+-    }
+-    #[cfg(any(target_os = "android", target_os = "ios"))]
+-    {
+-        let mut state = hbb_common::config::get_online_state();
+-        if state > 0 {
+-            state = 1;
+-        }
+-        serde_json::json!({ "status_num": state }).to_string()
+-    }
++    serde_json::json!({ "status_num": 0 }).to_string()
+ }
+ 
+ pub fn main_check_connect_status() {
+-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-    start_option_status_sync(); // avoid multi calls
++    // Pure viewer client: never poll local host IPC or public server status.
+ }
+ 
+ pub fn main_is_using_public_server() -> bool {
+-    crate::using_public_server()
++    false
+ }
+ 
+ pub fn main_discover() {
+-    discover();
++    // Pure viewer client: LAN discovery disabled.
+ }
+ 
+ pub fn main_get_api_server() -> String {
+@@ -2200,20 +2188,11 @@ pub fn main_get_data_dir_ios(app_dir: String) -> SyncReturn<String> {
+ }
+ 
+ pub fn main_stop_service() {
+-    #[cfg(target_os = "android")]
+-    {
+-        config::Config::set_option("stop-service".into(), "Y".into());
+-        crate::rendezvous_mediator::RendezvousMediator::restart();
+-    }
++    // Pure viewer client: no local host service.
+ }
+ 
+ pub fn main_start_service() {
+-    #[cfg(target_os = "android")]
+-    {
+-        config::Config::set_option("stop-service".into(), "".into());
+-        crate::rendezvous_mediator::reset_needs_deploy_notification();
+-        crate::rendezvous_mediator::RendezvousMediator::restart();
+-    }
++    // Pure viewer client: no local host service.
+ }
+ 
+ pub fn main_update_temporary_password() {
+diff --git a/src/main.rs b/src/main.rs
+index 7cdbcb7..7a16712 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -11,8 +11,6 @@ fn main() {
+         eprintln!("Global initialization failed.");
+         return;
+     }
+-    common::test_rendezvous_server();
+-    common::test_nat_type();
+     common::global_clean();
+ }
+ 
