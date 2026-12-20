@@ -48,6 +48,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn("--bin rustdesk-mini-host --no-default-features --features hwcodec,vram", host)
         self.assertIn("dumpbin /dependents", host)
         self.assertIn("flutter_rust_bridge_codegen --version 1.80.1", str(self.jobs["generate-bridge"]))
+        self.assertIn("libclang-dev", str(self.jobs["generate-bridge"]))
         client = str(self.jobs["build-client-win64"])
         self.assertIn("--lib --no-default-features --features flutter,hwcodec,vram", client)
         self.assertIn("flutter build windows --release", client)
@@ -107,8 +108,10 @@ class DeploymentTests(unittest.TestCase):
         install = read("scripts/install-host-service.ps1")
         uninstall = read("scripts/uninstall-host-service.ps1")
         for script in (install, uninstall):
+            self.assertIn("#Requires -Version 5.1", script)
             self.assertIn("#Requires -RunAsAdministrator", script)
             self.assertIn("RustDeskMiniSvc", script)
+            self.assertIn("$LASTEXITCODE", script)
         self.assertIn("Set-PrivateConfigAcl $configDir", install)
         self.assertIn("Set-PrivateConfigAcl $config\n", install)
         self.assertIn("RemoveAccessRuleSpecific", install)
@@ -116,7 +119,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("/inheritance:r", grants)
         self.assertEqual(grants.split("/grant:r ")[1], '"*S-1-5-18:$rights" "*S-1-5-32-544:$rights"')
         self.assertIn("(OI)(CI)F", install)
-        for command in ("--set-password", "--check-config", "start= auto", "sc.exe failure", "ForceConfig"):
+        for command in ("--set-password", "--check-config", "start= auto", "failure $service", "ForceConfig"):
             self.assertIn(command, install)
         for command in ("Stop-Service", "sc.exe delete", "--tray", "if ($PurgeConfig)", "if ($RemoveInstallDir)"):
             self.assertIn(command, uninstall)

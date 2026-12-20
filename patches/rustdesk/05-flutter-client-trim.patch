@@ -1,5 +1,5 @@
 diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
-index 01a20d7..8fd00bd 100644
+index 01a20d7..5cc488f 100644
 --- a/flutter/lib/common.dart
 +++ b/flutter/lib/common.dart
 @@ -1,4 +1,5 @@
@@ -154,15 +154,15 @@ index 01a20d7..8fd00bd 100644
 -          rustDeskWinManager.newPortForward(id!, true,
 -              loginMethod: loginMethod,
 -              password: password, forceRelay: forceRelay);
--        });
++          rustDeskWinManager.newFileTransfer(normalized, password: password);
+         });
 -        break;
 -      case UriLinkType.terminal:
 -        Future.delayed(Duration.zero, () {
 -          rustDeskWinManager.newTerminal(id!,
 -              loginMethod: loginMethod,
 -              password: password, forceRelay: forceRelay);
-+          rustDeskWinManager.newFileTransfer(normalized, password: password);
-         });
+-        });
 -        break;
 +        return true;
 +      default:
@@ -178,7 +178,21 @@ index 01a20d7..8fd00bd 100644
    }
  
    return false;
-@@ -2610,23 +2571,30 @@ connect(BuildContext context, String id,
+@@ -2469,7 +2430,12 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
+   } else if (options.contains(uri.authority)) {
+     command = '--${uri.authority}';
+     if (uri.path.length > 1) {
+-      id = uri.path.substring(1);
++      final rawTarget = uri.path.substring(1);
++      try {
++        id = Uri.decodeComponent(rawTarget);
++      } catch (_) {
++        id = rawTarget;
++      }
+     }
+   } else if (uri.authority.length > 2 &&
+       (uri.path.length <= 1 ||
+@@ -2610,23 +2576,30 @@ connect(BuildContext context, String id,
      String? connToken,
      bool? isSharedPassword,
      String loginMethod = ''}) async {
@@ -216,7 +230,7 @@ index 01a20d7..8fd00bd 100644
    assert(!(isFileTransfer && isTcpTunneling && isRDP),
        "more than one connect type");
  
-@@ -3061,7 +3029,7 @@ int versionCmp(String v1, String v2) {
+@@ -3061,7 +3034,7 @@ int versionCmp(String v1, String v2) {
  }
  
  String getWindowName({WindowType? overrideType}) {
@@ -225,7 +239,7 @@ index 01a20d7..8fd00bd 100644
    switch (overrideType ?? kWindowType) {
      case WindowType.Main:
        return name;
-@@ -4008,14 +3976,11 @@ setResizable(bool resizable) {
+@@ -4008,14 +3981,11 @@ setResizable(bool resizable) {
  
  isOptionFixed(String key) => bind.mainIsOptionFixed(key: key);
  
@@ -861,7 +875,7 @@ index 4636f2b..edde68c 100644
                  decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                  padding:
 diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
-index 725be58..2f5b1d0 100644
+index 725be58..56b5813 100644
 --- a/flutter/lib/desktop/widgets/remote_toolbar.dart
 +++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
 @@ -851,11 +851,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
@@ -877,6 +891,21 @@ index 725be58..2f5b1d0 100644
      toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
      final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
      // innerAxis: how the toolbar icons themselves flow.
+@@ -1785,11 +1781,9 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+         Divider(),
+         toggles(),
+       ];
+-      // privacy mode
+-      final privacyModeState = PrivacyModeState.find(id);
+-      if (ffi.connType == ConnType.defaultConn &&
+-          (pi.features.privacyMode || privacyModeState.isNotEmpty) &&
+-          (ffiModel.keyboard || privacyModeState.isNotEmpty)) {
++      // Privacy mode is trimmed in rustdesk-mini client.
++      if (false) {
++        final privacyModeState = PrivacyModeState.find(id);
+         final privacyModeList =
+             toolbarPrivacyMode(privacyModeState, context, id, ffi);
+         if (privacyModeList.length == 1) {
 diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
 index 09250a8..aef5d02 100644
 --- a/flutter/lib/main.dart
@@ -1109,14 +1138,28 @@ index 4ac6b99..00f2d86 100644
    if (get_rustdesk_app_name) {
      wchar_t app_name_buffer[512] = {0};
 diff --git a/src/flutter.rs b/src/flutter.rs
-index 2f4efad..2658a7f 100644
+index 2f4efad..3e48a4a 100644
 --- a/src/flutter.rs
 +++ b/src/flutter.rs
-@@ -105,6 +105,112 @@ fn load_plugin_in_app_path(dll_name: &str) -> Result<Library, LibError> {
+@@ -105,6 +105,136 @@ fn load_plugin_in_app_path(dll_name: &str) -> Result<Library, LibError> {
      }
  }
  
 +pub(crate) const MINI_CLIENT_APP_NAME: &str = "RustDesk Mini Client";
++
++#[cfg(windows)]
++fn percent_encode_uri_component(input: &str) -> String {
++    let mut out = String::with_capacity(input.len());
++    for byte in input.bytes() {
++        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
++            out.push(byte as char);
++        } else {
++            use std::fmt::Write;
++            let _ = write!(&mut out, "%{:02X}", byte);
++        }
++    }
++    out
++}
 +
 +#[cfg(windows)]
 +fn parse_client_direct_invoke_uri(args: &[String]) -> Option<String> {
@@ -1156,15 +1199,18 @@ index 2f4efad..2658a7f 100644
 +    }
 +    let authority = authority?;
 +    let target = target.filter(|s| !s.trim().is_empty())?;
++    let encoded_target = percent_encode_uri_component(target.trim());
 +    let query = match password {
-+        Some(pwd) if !pwd.is_empty() => format!("?password={pwd}"),
++        Some(pwd) if !pwd.is_empty() => {
++            format!("?password={}", percent_encode_uri_component(&pwd))
++        }
 +        _ => String::new(),
 +    };
 +    Some(format!(
 +        "{}{}/{}{}",
 +        crate::get_uri_prefix(),
 +        authority,
-+        target.trim(),
++        encoded_target,
 +        query
 +    ))
 +}
@@ -1183,6 +1229,13 @@ index 2f4efad..2658a7f 100644
 +            return None;
 +        } else if first == "--build-date" {
 +            println!("{}", crate::BUILD_DATE);
++            return None;
++        } else if first == "--check-hwcodec-config" {
++            #[cfg(feature = "hwcodec")]
++            {
++                let json = scrap::hwcodec::check_available_hwcodec();
++                println!("{}{}", scrap::hwcodec::HWCODEC_CONFIG_STDOUT_PREFIX, json);
++            }
 +            return None;
 +        }
 +    }
@@ -1225,7 +1278,7 @@ index 2f4efad..2658a7f 100644
  /// FFI for rustdesk core's main entry.
  /// Return true if the app should continue running with UI(possibly Flutter), false if the app should exit.
  /// On macOS, command-only paths exit here because the Swift caller ignores
-@@ -123,14 +229,8 @@ pub extern "C" fn rustdesk_core_main() -> bool {
+@@ -123,14 +253,8 @@ pub extern "C" fn rustdesk_core_main() -> bool {
          }
      }
      #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1242,7 +1295,7 @@ index 2f4efad..2658a7f 100644
          None => {
              #[cfg(target_os = "macos")]
              std::process::exit(CORE_MAIN_EXIT_SUCCESS);
-@@ -152,14 +252,8 @@ pub extern "C" fn rustdesk_core_main_args(args_len: *mut c_int) -> *mut *mut c_c
+@@ -152,14 +276,8 @@ pub extern "C" fn rustdesk_core_main_args(args_len: *mut c_int) -> *mut *mut c_c
      unsafe { std::ptr::write(args_len, 0) };
      #[cfg(not(any(target_os = "android", target_os = "ios")))]
      {
@@ -1259,7 +1312,7 @@ index 2f4efad..2658a7f 100644
          }
          return std::ptr::null_mut() as _;
      }
-@@ -226,7 +320,7 @@ pub unsafe extern "C" fn free_c_args(ptr: *mut *mut c_char, len: c_int) {
+@@ -226,7 +344,7 @@ pub unsafe extern "C" fn free_c_args(ptr: *mut *mut c_char, len: c_int) {
  #[cfg(windows)]
  #[no_mangle]
  pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) -> i32 {
@@ -1346,7 +1399,7 @@ index c0831f1..9c304f9 100644
  
  pub fn main_update_temporary_password() {
 diff --git a/src/main.rs b/src/main.rs
-index 7cdbcb7..7a16712 100644
+index b1791cb..c5bed1e 100644
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -11,8 +11,6 @@ fn main() {
@@ -1358,3 +1411,21 @@ index 7cdbcb7..7a16712 100644
      common::global_clean();
  }
  
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+index 2751a46..930b2af 100644
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -1616,12 +1616,7 @@ pub fn check_hwcodec() {
+         static ONCE: Once = Once::new();
+ 
+         ONCE.call_once(|| {
+-            if crate::platform::is_installed() {
+-                ipc::notify_server_to_check_hwcodec().ok();
+-                ipc::client_get_hwcodec_config_thread(3);
+-            } else {
+-                scrap::hwcodec::start_check_process();
+-            }
++            scrap::hwcodec::start_check_process();
+         })
+     }
+ }

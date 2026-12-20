@@ -25,7 +25,7 @@ import sys
 from typing import Iterable
 
 
-DEFAULT_INCLUDE_PATHS: tuple[str, ...] = ("src", "libs", "flutter/lib")
+DEFAULT_INCLUDE_PATHS: tuple[str, ...] = ("src", "libs", "flutter/lib", "flutter/windows")
 
 DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -64,10 +64,11 @@ DEFAULT_SOURCE_EXTS: frozenset[str] = frozenset(
         ".swift",
         ".js",
         ".ts",
+        ".ps1",
     }
 )
 
-HASH_COMMENT_EXTS: frozenset[str] = frozenset({".toml", ".yaml", ".yml", ".py", ".sh"})
+HASH_COMMENT_EXTS: frozenset[str] = frozenset({".toml", ".yaml", ".yml", ".py", ".sh", ".ps1"})
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,23 @@ RULES: tuple[AuditRule, ...] = (
         category="http-update",
         pattern=re.compile(r"\b(?:package:http/http\.dart|HttpClient\s*\(|Dio\s*\()"),
         description="Flutter/Dart 外部 HTTP 客户端调用",
+    ),
+    AuditRule(
+        rule_id="http.win-native",
+        category="http-update",
+        pattern=re.compile(
+            r"\b(?:WinHttpOpen|WinHttpConnect|WinHttpOpenRequest|InternetOpen[AW]?|InternetOpenUrl[AW]?|HttpOpenRequest[AW]?|URLDownloadToFile[AW]?)\b"
+        ),
+        description="Windows 原生 WinHTTP / WinINet / URLMon 外部网络调用",
+    ),
+    AuditRule(
+        rule_id="http.powershell",
+        category="http-update",
+        pattern=re.compile(
+            r"\b(?:Invoke-WebRequest|Invoke-RestMethod|System\.Net\.WebClient|Net\.Http\.HttpClient|DownloadString|DownloadFile)\b",
+            re.IGNORECASE,
+        ),
+        description="PowerShell 外部 HTTP 下载或请求调用",
     ),
 )
 

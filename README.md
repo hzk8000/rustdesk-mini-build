@@ -128,7 +128,7 @@ Host 取 `target/release/rustdesk-mini-host.exe`。Client 由 CMake 自动安装
 
 ## Windows 绿色部署
 
-将 Host 包解压到独立目录，在该目录打开管理员 PowerShell 7.4 或更新版本，执行 `.\install-host-service.ps1`。首次安装按提示设置永久密码，空哈希无法通过 `--check-config`。程序安装到 `%ProgramFiles%\rustdesk-mini`，配置在 `%ProgramData%\rustdesk-mini\config.toml`，仅 SYSTEM 与 Administrators 可访问。升级会停止服务并保留配置，`-ForceConfig` 会覆盖配置并要求重设密码。
+将 Host 包解压到独立目录，在该目录打开管理员 PowerShell（兼容 Windows PowerShell 5.1 与 PowerShell 7+），执行 `.\install-host-service.ps1`。首次安装按提示设置永久密码，空哈希无法通过 `--check-config`。程序安装到 `%ProgramFiles%\rustdesk-mini`，配置在 `%ProgramData%\rustdesk-mini\config.toml`，仅 SYSTEM 与 Administrators 可访问。升级会停止服务并保留配置，`-ForceConfig` 会覆盖配置并要求重设密码。
 
 服务设为自动启动，安装结束时保持停止。默认只监听回环地址。远程使用前，将 `listen_addr` 改为实际内网 IP，将 `allowed_ips` 限制为桥接机地址。按实际地址调整安装脚本输出的防火墙命令，首次部署示例如下。确认网络配置文件适用，并检查是否已有更宽泛的入站规则。
 

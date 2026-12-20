@@ -88,6 +88,68 @@ index 5c2372d..da3c77b 100644
      fn read_dir(&self, path: String, include_hidden: bool) -> sciter::Value {
          match fs::read_dir(&fs::get_path(&path), include_hidden) {
              Err(_) => sciter::Value::null(),
+diff --git a/src/ipc.rs b/src/ipc.rs
+index b0bc797..d9f39e1 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -746,6 +746,13 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
+         {
+             if postfix == "_portable_service" {
+                 portable_service_listener_security_attributes()
++            } else if postfix == "_cm" && crate::mini_host::is_headless_host() {
++                match crate::platform::windows::current_process_user_sid_string() {
++                    Ok(owner) => SecurityAttributes::from_sddl(&format!(
++                        "O:{owner}D:P(A;;GA;;;SY)(A;;GA;;;{owner})"
++                    )),
++                    Err(_) => SecurityAttributes::from_sddl("D:P(A;;GA;;;SY)"),
++                }
+             } else if is_windows_main_or_service_ipc(postfix) {
+                 ipc_windows::listener_security_attributes()
+             } else {
+@@ -762,7 +769,10 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
+         Err(err) => {
+             log::error!("Failed to set ipc{} security: {}", postfix, err);
+             #[cfg(windows)]
+-            if postfix == "_portable_service" || is_windows_main_or_service_ipc(postfix) {
++            if postfix == "_portable_service"
++                || is_windows_main_or_service_ipc(postfix)
++                || (postfix == "_cm" && crate::mini_host::is_headless_host())
++            {
+                 // Protected endpoints must not start with default ACLs.
+                 return Err(err.into());
+             }
+@@ -1587,7 +1597,9 @@ fn user_main_ipc_server_uid() -> ResultType<u32> {
+ 
+ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmpl<ConnClient>> {
+     #[cfg(windows)]
+-    if is_windows_main_or_service_ipc(postfix) {
++    if is_windows_main_or_service_ipc(postfix)
++        || (postfix == "_cm" && crate::mini_host::is_headless_host())
++    {
+         return Ok(ConnectionTmpl::new(
+             timeout(
+                 ms_timeout,
+diff --git a/src/ipc/auth.rs b/src/ipc/auth.rs
+index 3266e8d..c70f0b6 100644
+--- a/src/ipc/auth.rs
++++ b/src/ipc/auth.rs
+@@ -757,14 +757,14 @@ where
+         (authorized, peer_uid, active_uid)
+     }
+ 
+-    pub(super) fn peer_pid(&self) -> Option<u32> {
++    pub(crate) fn peer_pid(&self) -> Option<u32> {
+         peer_pid_from_fd(self.inner.get_ref().as_raw_fd())
+     }
+ }
+ 
+ #[cfg(windows)]
+ impl ConnectionTmpl<parity_tokio_ipc::Connection> {
+-    fn peer_pid(&self) -> Option<u32> {
++    pub(crate) fn peer_pid(&self) -> Option<u32> {
+         let pipe_handle = self.inner.get_ref().as_raw_handle();
+         if pipe_handle.is_null() {
+             return None;
 diff --git a/src/keyboard.rs b/src/keyboard.rs
 index a4b3b82..f41e959 100644
 --- a/src/keyboard.rs
@@ -182,10 +244,10 @@ index 7cdbcb7..b1791cb 100644
          Some(crate::core_main::CoreMainAction::ExitFailure(err)) => {
 diff --git a/src/mini_host.rs b/src/mini_host.rs
 new file mode 100644
-index 0000000..8881f71
+index 0000000..588251e
 --- /dev/null
 +++ b/src/mini_host.rs
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,701 @@
 +//! Headless Host CLI & Service runtime for `rustdesk-mini-host`.
 +//!
 +//! Supported CLI commands:
@@ -232,6 +294,7 @@ index 0000000..8881f71
 +    SetPassword { from_stdin: bool },
 +    ShowStatus { json: bool },
 +    CheckConfig,
++    CheckHwCodecConfig,
 +    Help,
 +    Version,
 +}
@@ -301,6 +364,7 @@ index 0000000..8881f71
 +            }
 +            Ok(HostCliCommand::CheckConfig)
 +        }
++        "--check-hwcodec-config" => Ok(HostCliCommand::CheckHwCodecConfig),
 +        "--help" | "-h" => Ok(HostCliCommand::Help),
 +        "--version" | "-V" => Ok(HostCliCommand::Version),
 +        other => Err(format!(
@@ -674,6 +738,14 @@ index 0000000..8881f71
 +            println!("rustdesk-mini-host {}", crate::VERSION);
 +            ExitCode::SUCCESS
 +        }
++        HostCliCommand::CheckHwCodecConfig => {
++            #[cfg(feature = "hwcodec")]
++            {
++                let json = scrap::hwcodec::check_available_hwcodec();
++                println!("{}{}", scrap::hwcodec::HWCODEC_CONFIG_STDOUT_PREFIX, json);
++            }
++            ExitCode::SUCCESS
++        }
 +        HostCliCommand::CheckConfig => {
 +            let path = mini_config::config_path();
 +            match mini_config::check_config_and_acl() {
@@ -779,6 +851,10 @@ index 0000000..8881f71
 +            parse_cli_args(["--check-config"]),
 +            Ok(HostCliCommand::CheckConfig)
 +        );
++        assert_eq!(
++            parse_cli_args(["--check-hwcodec-config"]),
++            Ok(HostCliCommand::CheckHwCodecConfig)
++        );
 +        assert!(parse_cli_args([] as [&str; 0]).is_err());
 +        assert!(parse_cli_args(["--unknown"]).is_err());
 +        assert!(parse_cli_args(["--set-password", "--bogus"]).is_err());
@@ -875,10 +951,10 @@ index 0000000..8881f71
 +}
 diff --git a/src/mini_ipc.rs b/src/mini_ipc.rs
 new file mode 100644
-index 0000000..039b0fe
+index 0000000..11f8e85
 --- /dev/null
 +++ b/src/mini_ipc.rs
-@@ -0,0 +1,994 @@
+@@ -0,0 +1,1002 @@
 +//! Minimal local-only IPC boundary for `rustdesk-mini-host`.
 +//!
 +//! Strictly enforces a two-command allowlist:
@@ -1321,7 +1397,9 @@ index 0000000..039b0fe
 +    use winapi::shared::sddl::{
 +        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 +    };
-+    use winapi::shared::winerror::{ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED};
++    use winapi::shared::winerror::{
++        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
++    };
 +    use winapi::um::errhandlingapi::GetLastError;
 +    use winapi::um::fileapi::{CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING};
 +    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1334,7 +1412,7 @@ index 0000000..039b0fe
 +        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, SECURITY_IDENTIFICATION,
 +        SECURITY_SQOS_PRESENT,
 +    };
-+    use winapi::um::winnt::{GENERIC_READ, GENERIC_WRITE, HANDLE, PSECURITY_DESCRIPTOR};
++    use winapi::um::winnt::{FILE_GENERIC_READ, FILE_WRITE_DATA, HANDLE, PSECURITY_DESCRIPTOR};
 +
 +    pub fn default_pipe_name() -> String {
 +        std::env::var("RUSTDESK_MINI_IPC_PIPE").unwrap_or_else(|_| WINDOWS_PIPE_NAME.to_owned())
@@ -1482,11 +1560,12 @@ index 0000000..039b0fe
 +    pub fn send_request_windows(pipe_name: &str, req_json: &str) -> io::Result<IpcResponse> {
 +        let pipe_w = to_wide(pipe_name);
 +        let mut handle = INVALID_HANDLE_VALUE;
++        let mut not_found_retries = 0u32;
 +        for _ in 0..20 {
 +            handle = unsafe {
 +                CreateFileW(
 +                    pipe_w.as_ptr(),
-+                    GENERIC_READ | GENERIC_WRITE,
++                    FILE_GENERIC_READ | FILE_WRITE_DATA,
 +                    0,
 +                    null_mut(),
 +                    OPEN_EXISTING,
@@ -1502,6 +1581,11 @@ index 0000000..039b0fe
 +                unsafe {
 +                    WaitNamedPipeW(pipe_w.as_ptr(), 150);
 +                }
++                continue;
++            }
++            if err == ERROR_FILE_NOT_FOUND && not_found_retries < 3 {
++                not_found_retries += 1;
++                std::thread::sleep(std::time::Duration::from_millis(50));
 +                continue;
 +            }
 +            return Err(io::Error::from_raw_os_error(err as i32));
@@ -2437,10 +2521,10 @@ index f663dd4..143f582 100644
  
  #[cfg(target_os = "linux")]
 diff --git a/src/platform/windows.rs b/src/platform/windows.rs
-index ade1629..88de697 100644
+index ade1629..b8eb426 100644
 --- a/src/platform/windows.rs
 +++ b/src/platform/windows.rs
-@@ -560,6 +560,192 @@ pub fn start_os_service() {
+@@ -560,6 +560,229 @@ pub fn start_os_service() {
      }
  }
  
@@ -2477,17 +2561,47 @@ index ade1629..88de697 100644
 +    launch_privileged_process(session_id, &cmd)
 +}
 +
-+fn try_launch_mini_tray(session_id: DWORD) {
++fn launch_mini_tray_process(session_id: DWORD) -> HANDLE {
 +    let tray_enabled = crate::mini_config::load_config()
 +        .map(|c| c.tray.enabled)
 +        .unwrap_or(true);
 +    if !tray_enabled || session_id == 0 || session_id == 0xFFFFFFFF {
-+        return;
++        return NULL;
 +    }
-+    if let Ok(exe) = std::env::current_exe() {
-+        if let Some(exe_str) = exe.to_str() {
-+            let _ = run_exe_in_session(exe_str, vec!["--tray"], session_id, false);
++    let Ok(exe) = std::env::current_exe() else {
++        return NULL;
++    };
++    let Some(exe_str) = exe.to_str() else {
++        return NULL;
++    };
++    use std::os::windows::ffi::OsStrExt;
++    let cmd = format!("\"{}\" --tray", exe_str);
++    let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
++        .encode_wide()
++        .chain(Some(0))
++        .collect();
++    let mut token_pid = 0;
++    unsafe { LaunchProcessWin(wstr.as_ptr(), session_id, TRUE, FALSE, &mut token_pid) }
++}
++
++fn ensure_mini_tray(session_id: DWORD, h_tray: &mut HANDLE, tray_session_id: &mut DWORD) {
++    unsafe {
++        if !h_tray.is_null() {
++            let mut exit_code: DWORD = 0;
++            if *tray_session_id == session_id
++                && GetExitCodeProcess(*h_tray, &mut exit_code) == TRUE
++                && exit_code == STILL_ACTIVE
++            {
++                return;
++            }
++            CloseHandle(*h_tray);
++            *h_tray = NULL;
 +        }
++    }
++    let launched = launch_mini_tray_process(session_id);
++    if !launched.is_null() {
++        *h_tray = launched;
++        *tray_session_id = session_id;
 +    }
 +}
 +
@@ -2523,7 +2637,9 @@ index ade1629..88de697 100644
 +    let mut session_id = unsafe { get_current_session(share_rdp()) };
 +    log::info!("RustDeskMiniSvc active session id: {}", session_id);
 +    let mut h_process = launch_mini_server(session_id).unwrap_or(NULL);
-+    try_launch_mini_tray(session_id);
++    let mut h_tray: HANDLE = NULL;
++    let mut tray_session_id: DWORD = 0xFFFFFFFF;
++    ensure_mini_tray(session_id, &mut h_tray, &mut tray_session_id);
 +    let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
 +    let mut stored_usid = None;
 +    let mut last_tray_check = Instant::now();
@@ -2539,7 +2655,7 @@ index ade1629..88de697 100644
 +                session_id = current_active_session;
 +                unsafe { terminate_child_process(h_process) };
 +                h_process = launch_mini_server(session_id).unwrap_or(NULL);
-+                try_launch_mini_tray(session_id);
++                ensure_mini_tray(session_id, &mut h_tray, &mut tray_session_id);
 +            }
 +        }
 +
@@ -2572,7 +2688,7 @@ index ade1629..88de697 100644
 +                                stored_usid = Some(session_id);
 +                                unsafe { terminate_child_process(h_process) };
 +                                h_process = launch_mini_server(session_id).unwrap_or(NULL);
-+                                try_launch_mini_tray(session_id);
++                                ensure_mini_tray(session_id, &mut h_tray, &mut tray_session_id);
 +                            }
 +                        }
 +                        _ => {}
@@ -2598,7 +2714,7 @@ index ade1629..88de697 100644
 +                        match launch_mini_server(session_id) {
 +                            Ok(ptr) => {
 +                                h_process = ptr;
-+                                try_launch_mini_tray(session_id);
++                                ensure_mini_tray(session_id, &mut h_tray, &mut tray_session_id);
 +                            }
 +                            Err(err) => {
 +                                log::error!("RustDeskMiniSvc failed to launch --server: {}", err);
@@ -2609,13 +2725,18 @@ index ade1629..88de697 100644
 +                }
 +                if last_tray_check.elapsed() >= Duration::from_secs(10) {
 +                    last_tray_check = Instant::now();
-+                    try_launch_mini_tray(session_id);
++                    ensure_mini_tray(session_id, &mut h_tray, &mut tray_session_id);
 +                }
 +            }
 +        }
 +    }
 +
-+    unsafe { terminate_child_process(h_process) };
++    unsafe {
++        terminate_child_process(h_process);
++        if !h_tray.is_null() {
++            CloseHandle(h_tray);
++        }
++    }
 +
 +    status_handle.set_service_status(ServiceStatus {
 +        service_type: SERVICE_TYPE,
@@ -2710,10 +2831,10 @@ index 3b19427..d6615df 100644
          let args = vec!["--cm"];
          let run_done;
 diff --git a/src/ui_cm_interface.rs b/src/ui_cm_interface.rs
-index 64e1370..f567e29 100644
+index 64e1370..5b9b205 100644
 --- a/src/ui_cm_interface.rs
 +++ b/src/ui_cm_interface.rs
-@@ -878,6 +878,60 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
+@@ -878,6 +878,67 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
      quit_cm();
  }
  
@@ -2754,10 +2875,17 @@ index 64e1370..f567e29 100644
 +            while let Some(result) = incoming.next().await {
 +                match result {
 +                    Ok(stream) => {
-+                        tokio::spawn(IpcTaskRunner::<HeadlessUiCm>::ipc_task(
-+                            Connection::new(stream),
-+                            cm.clone(),
-+                        ));
++                        let conn = Connection::new(stream);
++                        let peer_pid = conn.peer_pid();
++                        if peer_pid != Some(std::process::id()) {
++                            log::warn!(
++                                "Rejected unauthorized headless _cm IPC peer: peer_pid={:?}, expected_pid={}",
++                                peer_pid,
++                                std::process::id()
++                            );
++                            continue;
++                        }
++                        tokio::spawn(IpcTaskRunner::<HeadlessUiCm>::ipc_task(conn, cm.clone()));
 +                    }
 +                    Err(err) => {
 +                        log::error!("Headless cm accept error: {:?}", err);

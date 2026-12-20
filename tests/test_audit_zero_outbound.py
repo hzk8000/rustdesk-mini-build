@@ -242,6 +242,26 @@ class TestAuditZeroOutbound(unittest.TestCase):
         rc, _, _, _ = self._run_cli()
         self.assertEqual(rc, 0)
 
+    def test_flutter_windows_winhttp_and_ps1_outbound_fail(self) -> None:
+        win_dir = self.root / "flutter" / "windows" / "runner"
+        win_dir.mkdir(parents=True)
+        (win_dir / "probe.cpp").write_text(
+            'void probe() { HINTERNET h = WinHttpOpen(L"ua", 0, 0, 0, 0); }\n',
+            encoding="utf-8",
+        )
+        rc, _, _, report = self._run_cli()
+        self.assertEqual(rc, 1)
+        self.assertIn("http.win-native", report.read_text(encoding="utf-8"))
+
+        (win_dir / "probe.cpp").unlink()
+        (win_dir / "deploy.ps1").write_text(
+            'Invoke-WebRequest -Uri "https://example.invalid/update"\n',
+            encoding="utf-8",
+        )
+        rc2, _, _, report2 = self._run_cli()
+        self.assertEqual(rc2, 1)
+        self.assertIn("http.powershell", report2.read_text(encoding="utf-8"))
+
 
 class TestApplyPatchesScript(unittest.TestCase):
     def setUp(self) -> None:

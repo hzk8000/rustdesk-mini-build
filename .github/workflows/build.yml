@@ -119,6 +119,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: upstream-src
+      - name: 安装 libclang 供 flutter_rust_bridge_codegen 使用
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm-dev
       - working-directory: upstream-src
         run: |
           cargo install cargo-expand --version 1.0.95 --locked

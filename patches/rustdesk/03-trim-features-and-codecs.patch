@@ -512,6 +512,69 @@ index 7aae973..dc1850f 100644
 -    #[cfg(feature = "vram")]
 -    fn set_output_texture(&mut self, _texture: bool) {}
  }
+diff --git a/libs/scrap/src/common/hwcodec.rs b/libs/scrap/src/common/hwcodec.rs
+index 806fd10..1217453 100644
+--- a/libs/scrap/src/common/hwcodec.rs
++++ b/libs/scrap/src/common/hwcodec.rs
+@@ -717,20 +717,36 @@ pub fn check_available_hwcodec() -> String {
+     serde_json::to_string(&c).unwrap_or_default()
+ }
+ 
++pub const HWCODEC_CONFIG_STDOUT_PREFIX: &str = "HWCODEC_CONFIG_JSON:";
++
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+ pub fn start_check_process() {
+     if !enable_hwcodec_option() || HwCodecConfig::already_set() {
+         return;
+     }
+     use hbb_common::allow_err;
++    use std::io::Read;
++    use std::process::Stdio;
+     use std::sync::Once;
+     let f = || {
+         if let Ok(exe) = std::env::current_exe() {
+-            if let Some(_) = exe.file_name().to_owned() {
++            if exe.file_name().is_some() {
+                 let arg = "--check-hwcodec-config";
+-                if let Ok(mut child) = std::process::Command::new(exe).arg(arg).spawn() {
++                if let Ok(mut child) = std::process::Command::new(exe)
++                    .arg(arg)
++                    .stdout(Stdio::piped())
++                    .stderr(Stdio::null())
++                    .spawn()
++                {
+                     #[cfg(windows)]
+                     hwcodec::common::child_exit_when_parent_exit(child.id());
++                    let reader = child.stdout.take().map(|mut stdout| {
++                        std::thread::spawn(move || {
++                            let mut buf = String::new();
++                            let _ = stdout.read_to_string(&mut buf);
++                            buf
++                        })
++                    });
+                     // wait up to 30 seconds, it maybe slow on windows startup for poorly performing machines
+                     for _ in 0..30 {
+                         std::thread::sleep(std::time::Duration::from_secs(1));
+@@ -755,6 +771,19 @@ pub fn start_check_process() {
+                             log::error!("Check hwcodec config, error attempting to wait: {e}")
+                         }
+                     }
++                    if let Some(handle) = reader {
++                        if let Ok(output) = handle.join() {
++                            for line in output.lines().rev() {
++                                if let Some(json) = line.trim().strip_prefix(HWCODEC_CONFIG_STDOUT_PREFIX) {
++                                    let json = json.trim();
++                                    if !json.is_empty() {
++                                        HwCodecConfig::set(json.to_owned());
++                                        break;
++                                    }
++                                }
++                            }
++                        }
++                    }
+                 }
+             }
+         };
 diff --git a/libs/scrap/src/common/record.rs b/libs/scrap/src/common/record.rs
 index 08a086e..ebcae44 100644
 --- a/libs/scrap/src/common/record.rs
@@ -949,7 +1012,7 @@ index 08a086e..ebcae44 100644
      }
  }
 diff --git a/src/client.rs b/src/client.rs
-index b4b33bb..08f7ee3 100644
+index b4b33bb..584c441 100644
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -2,15 +2,7 @@
@@ -968,7 +1031,7 @@ index b4b33bb..08f7ee3 100644
  use serde::{Deserialize, Serialize};
  use std::{
      collections::HashMap,
-@@ -94,10 +86,7 @@ pub use super::lang::*;
+@@ -94,13 +86,6 @@ pub use super::lang::*;
  
  mod login_method;
  
@@ -976,11 +1039,13 @@ index b4b33bb..08f7ee3 100644
 -mod audio_playback;
 -#[cfg(target_os = "windows")]
 -mod audio_playback_recovery;
-+
- #[cfg(all(test, not(target_os = "linux")))]
- #[path = "client/tests/audio_state_tests.rs"]
- mod audio_state_tests;
-@@ -159,10 +148,6 @@ struct ClipboardState {
+-#[cfg(all(test, not(target_os = "linux")))]
+-#[path = "client/tests/audio_state_tests.rs"]
+-mod audio_state_tests;
+ pub mod file_trait;
+ pub mod helper;
+ pub mod io_loop;
+@@ -159,10 +144,6 @@ struct ClipboardState {
      running: bool,
  }
  
@@ -991,7 +1056,7 @@ index b4b33bb..08f7ee3 100644
  
  #[cfg(not(any(target_os = "android", target_os = "ios")))]
  lazy_static::lazy_static! {
-@@ -610,504 +595,13 @@ impl ClientClipboardHandler {
+@@ -610,504 +591,13 @@ impl ClientClipboardHandler {
      }
  }
  
@@ -1500,7 +1565,7 @@ index b4b33bb..08f7ee3 100644
  }
  
  /// Video handler for the [`Client`].
-@@ -1224,24 +718,10 @@ impl VideoHandler {
+@@ -1224,24 +714,10 @@ impl VideoHandler {
          self.first_frame = true;
      }
  
@@ -1528,7 +1593,7 @@ index b4b33bb..08f7ee3 100644
      }
  }
  
-@@ -2613,34 +2093,9 @@ pub fn start_video_thread<F, T>(
+@@ -2613,34 +2089,9 @@ pub fn start_video_thread<F, T>(
      });
  }
  

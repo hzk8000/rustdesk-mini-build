@@ -1,10 +1,9 @@
-#Requires -Version 7.4
+﻿#Requires -Version 5.1
 #Requires -RunAsAdministrator
 [CmdletBinding()]
 param([switch]$PurgeConfig, [switch]$RemoveInstallDir)
 
 $ErrorActionPreference = 'Stop'
-$PSNativeCommandUseErrorActionPreference = $true
 $service = 'RustDeskMiniSvc'
 $installDir = Join-Path $env:ProgramFiles 'rustdesk-mini'
 $exe = Join-Path $installDir 'rustdesk-mini-host.exe'
@@ -12,7 +11,10 @@ $configDir = Join-Path $env:ProgramData 'rustdesk-mini'
 
 if (Get-Service -Name $service -ErrorAction SilentlyContinue) {
     Stop-Service -Name $service
-    sc.exe delete $service
+    & sc.exe delete $service
+    if ($LASTEXITCODE -ne 0) {
+        throw "sc.exe delete $service 失败，退出码: $LASTEXITCODE"
+    }
 }
 Get-CimInstance Win32_Process -Filter "Name='rustdesk-mini-host.exe'" |
     Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -match '\s--tray\s*$' } |
