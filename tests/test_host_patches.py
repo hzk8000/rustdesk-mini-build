@@ -37,6 +37,21 @@ def _resolve_patch_file(subpath: str) -> Path:
 
 
 class HostPatchQueueTests(unittest.TestCase):
+    def test_setup_gui_boundaries(self) -> None:
+        patch = _resolve_patch_file("rustdesk/08-host-setup-gui.patch").read_text(encoding="utf-8")
+        self.assertNotIn("diff --git a/src/mini_ipc.rs", patch)
+        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
+        for marker in ('Some("--gui")', 'pub mod mini_gui', 'ShellExecuteW', '"runas"',
+                       'CreateWindowExW', 'CBS_DROPDOWN', 'Microsoft YaHei UI', 'GetDpiForWindow',
+                       'TaskDialogIndirect', 'SystemRandom', 'generate_firewall_commands',
+                       'uninstall(purge, false)', '以管理员身份修改配置', 'WM_LBUTTONDBLCLK',
+                       '查看状态 / 配置…', 'mini_ipc::query_status()'):
+            self.assertIn(marker, added)
+        self.assertNotRegex(added, r'permanent_password_hash|powershell\.exe|New-NetFirewallRule')
+        tray = added.split("++ b/src/mini_tray.rs", 1)[-1]
+        self.assertIn("ShellExecuteW", tray)
+        self.assertNotIn("mini_ipc::", tray)
+
     def test_patch_03_and_04_do_not_touch_flutter_or_ffi_boundaries(self) -> None:
         for name in (
             "rustdesk/03-trim-features-and-codecs.patch",

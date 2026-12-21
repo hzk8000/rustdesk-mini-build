@@ -1,0 +1,1257 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 695e0f9..36b77e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -109,6 +109,7 @@ qrcode-generator = "4.1"
+ [target.'cfg(target_os = "windows")'.dependencies]
+ winapi = { version = "0.3", features = [
+     "winuser",
++    "commctrl",
+     "wincrypt",
+     "shellscalingapi",
+     "pdh",
+diff --git a/src/bin/rustdesk_mini_host.rs b/src/bin/rustdesk_mini_host.rs
+index a6067b1..ce54138 100644
+--- a/src/bin/rustdesk_mini_host.rs
++++ b/src/bin/rustdesk_mini_host.rs
+@@ -28,7 +28,7 @@ fn attach_parent_console() {
+ fn main() -> std::process::ExitCode {
+     #[cfg(windows)]
+     match std::env::args().nth(1).as_deref() {
+-        None => return librustdesk::mini_host::run_default_entry(),
++        None | Some("--gui") => return librustdesk::mini_host::run_default_entry(),
+         Some("--service" | "--server" | "--tray") => {}
+         _ => attach_parent_console(),
+     }
+diff --git a/src/lib.rs b/src/lib.rs
+index 9779e53..b6f6c58 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -17,6 +17,8 @@ pub mod mini_ipc;
+ pub mod mini_tray;
+ pub mod mini_host;
+ pub mod mini_install;
++#[cfg(any(windows, test))]
++pub mod mini_gui;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
+ mod rendezvous_mediator;
+diff --git a/src/mini_gui.rs b/src/mini_gui.rs
+new file mode 100644
+index 0000000..740353e
+--- /dev/null
++++ b/src/mini_gui.rs
+@@ -0,0 +1,161 @@
++//! Host setup. Only an elevated process may load private configuration.
++use crate::mini_install::{self, NetworkUpdate};
++use ring::rand::{SecureRandom, SystemRandom};
++use std::net::Ipv4Addr;
++
++#[cfg(windows)]
++mod win32;
++#[cfg(windows)]
++pub use win32::run;
++
++#[derive(Debug, PartialEq, Eq)]
++enum Mode {
++    Elevate,
++    ReadOnly,
++    Edit,
++}
++
++fn mode(installed: bool, admin: bool) -> Mode {
++    match (installed, admin) {
++        (_, true) => Mode::Edit,
++        (true, false) => Mode::ReadOnly,
++        (false, false) => Mode::Elevate,
++    }
++}
++
++fn status_text(installed: bool, running: bool, peer: Option<&str>) -> String {
++    match (installed, running, peer) {
++        (false, _, _) => "未安装".into(),
++        (_, false, _) => "已停止".into(),
++        (_, _, None) => "运行中 - 空闲".into(),
++        (_, _, Some(ip)) => format!("运行中 - 已接入 {ip}"),
++    }
++}
++
++fn default_address(addresses: &[Ipv4Addr]) -> Ipv4Addr {
++    addresses
++        .iter()
++        .copied()
++        .find(Ipv4Addr::is_private)
++        .unwrap_or(Ipv4Addr::LOCALHOST)
++}
++
++fn network(address: &str, port: &str, rules: &str) -> Result<NetworkUpdate, &'static str> {
++    let address = address
++        .trim()
++        .parse()
++        .map_err(|_| "请输入有效的监听 IP 地址")?;
++    let port = port
++        .trim()
++        .parse::<u16>()
++        .ok()
++        .filter(|p| *p > 0)
++        .ok_or("端口范围为 1 至 65535")?;
++    let csv = rules
++        .split([',', '\n'])
++        .map(str::trim)
++        .filter(|line| !line.is_empty())
++        .collect::<Vec<_>>()
++        .join(",");
++    if csv.is_empty() && !rules.trim().is_empty() {
++        return Err("请填写有效来源，或清空白名单");
++    }
++    let allowed =
++        mini_install::parse_allowed_ips(&csv).map_err(|_| "请用逗号或换行分隔有效的 IP 或 CIDR")?;
++    Ok(NetworkUpdate {
++        listen_addr: Some(address),
++        port: Some(port),
++        allowed_ips: Some(allowed),
++    })
++}
++
++fn validate_password(installed: bool, password: &str) -> Result<(), &'static str> {
++    if installed && password.is_empty() || !password.trim().is_empty() {
++        Ok(())
++    } else {
++        Err("请填写永久密码，不能只包含空白字符")
++    }
++}
++
++const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++
++fn random_password() -> Result<String, &'static str> {
++    let mut bytes = [0u8; 24];
++    SystemRandom::new()
++        .fill(&mut bytes)
++        .map_err(|_| "无法生成随机密码")?;
++    Ok(bytes
++        .iter()
++        .map(|b| ALPHABET[(b & 63) as usize] as char)
++        .collect())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn entry_depends_on_service_and_token() {
++        assert_eq!(mode(false, false), Mode::Elevate);
++        assert_eq!(mode(true, false), Mode::ReadOnly);
++        for installed in [true, false] {
++            assert_eq!(mode(installed, true), Mode::Edit);
++        }
++    }
++
++    #[test]
++    fn prefer_first_private_interface() {
++        assert_eq!(default_address(&[]), Ipv4Addr::LOCALHOST);
++        let ips = ["8.8.8.8", "192.168.1.2", "10.0.0.1"].map(|ip| ip.parse().unwrap());
++        assert_eq!(default_address(&ips), ips[1]);
++        assert_eq!(default_address(&ips[..1]), Ipv4Addr::LOCALHOST);
++    }
++
++    #[test]
++    fn localized_status() {
++        assert_eq!(status_text(false, false, None), "未安装");
++        assert_eq!(status_text(true, false, None), "已停止");
++        assert_eq!(status_text(true, true, None), "运行中 - 空闲");
++        assert_eq!(
++            status_text(true, true, Some("10.1.2.3")),
++            "运行中 - 已接入 10.1.2.3"
++        );
++    }
++
++    #[test]
++    fn network_and_password_policy() {
++        let form = network("0.0.0.0", "21118", "10.0.0.1, 10.0.0.2\r\n10.0.1.0/24\n").unwrap();
++        assert_eq!(form.allowed_ips.unwrap().len(), 3);
++        assert!(network("127.0.0.1", "80", ", ,").is_err());
++        assert!(network("bad", "21118", "").is_err());
++        for port in ["0", "65536", "abc"] {
++            assert!(network("127.0.0.1", port, "").is_err());
++        }
++        assert!(network("127.0.0.1", "80", "1.2.3.4/33").is_err());
++        assert!(network("127.0.0.1", "80", "")
++            .unwrap()
++            .allowed_ips
++            .unwrap()
++            .is_empty());
++        assert!(validate_password(false, "").is_err());
++        assert!(validate_password(true, "").is_ok());
++        assert!(validate_password(true, "   ").is_err());
++        assert!(validate_password(false, "new password").is_ok());
++    }
++
++    #[test]
++    fn passwords_have_144_random_bits() {
++        assert_eq!(ALPHABET.len(), 64);
++        assert_eq!(
++            ALPHABET
++                .iter()
++                .collect::<std::collections::HashSet<_>>()
++                .len(),
++            64
++        );
++        let first = random_password().unwrap();
++        assert_eq!(first.len(), 24);
++        assert!(first.bytes().all(|b| ALPHABET.contains(&b)));
++        assert_ne!(first, random_password().unwrap());
++    }
++}
+diff --git a/src/mini_gui/win32.rs b/src/mini_gui/win32.rs
+new file mode 100644
+index 0000000..f053175
+--- /dev/null
++++ b/src/mini_gui/win32.rs
+@@ -0,0 +1,771 @@
++use super::*;
++use crate::{mini_host, mini_ipc};
++use std::{
++    io, mem,
++    os::windows::ffi::OsStrExt,
++    process::ExitCode,
++    ptr::{null, null_mut},
++    sync::mpsc,
++    thread,
++    time::Duration,
++};
++use winapi::{
++    shared::{minwindef::*, windef::*, winerror::ERROR_CANCELLED},
++    um::{
++        commctrl::*,
++        libloaderapi::GetModuleHandleW,
++        shellapi::ShellExecuteW,
++        winbase::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
++        wingdi::*,
++        winuser::*,
++    },
++};
++use windows_service::service::ServiceState;
++
++const STATUS: i32 = 10;
++const START: i32 = 11;
++const STOP: i32 = 12;
++const RESTART: i32 = 13;
++const ADDRESS: i32 = 14;
++const PORT: i32 = 15;
++const RULES: i32 = 16;
++const HINT: i32 = 17;
++const PASSWORD: i32 = 18;
++const SHOW: i32 = 19;
++const GENERATE: i32 = 20;
++const COPY: i32 = 21;
++const SAVE: i32 = 22;
++const FIREWALL: i32 = 23;
++const REMOVE: i32 = 24;
++const ELEVATE: i32 = 25;
++const AUTH_HINT: i32 = 26;
++const ACTION: UINT = WM_APP + 1;
++
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain(Some(0)).collect()
++}
++
++unsafe fn message(owner: HWND, text: &str, icon: UINT) {
++    MessageBoxW(
++        owner,
++        wide(text).as_ptr(),
++        wide("RustDesk Mini 受控端").as_ptr(),
++        icon,
++    );
++}
++
++unsafe fn elevate(owner: HWND) -> Result<bool, &'static str> {
++    let exe = std::env::current_exe().map_err(|_| "无法定位当前程序")?;
++    let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
++    let verb = wide("runas");
++    let args = wide("--gui");
++    let result = ShellExecuteW(
++        owner,
++        verb.as_ptr(),
++        path.as_ptr(),
++        args.as_ptr(),
++        null(),
++        SW_SHOWNORMAL,
++    );
++    if result as isize > 32 {
++        Ok(true)
++    } else if io::Error::last_os_error().raw_os_error() == Some(ERROR_CANCELLED as i32) {
++        Ok(false)
++    } else {
++        Err("无法以管理员身份启动配置窗口")
++    }
++}
++
++unsafe fn confirm_removal(owner: HWND) -> Result<Option<bool>, &'static str> {
++    let title = wide("卸载服务");
++    let question = wide("确定停止并卸载 RustDesk Mini 服务？");
++    let label = wide(r"同时删除配置文件与密钥 (%ProgramData%\rustdesk-mini)");
++    let mut dialog: TASKDIALOGCONFIG = mem::zeroed();
++    dialog.cbSize = mem::size_of_val(&dialog) as u32;
++    dialog.hwndParent = owner;
++    dialog.dwCommonButtons = TDCBF_OK_BUTTON | TDCBF_CANCEL_BUTTON;
++    dialog.nDefaultButton = IDCANCEL;
++    dialog.pszWindowTitle = title.as_ptr();
++    dialog.pszMainInstruction = question.as_ptr();
++    dialog.pszVerificationText = label.as_ptr();
++    let mut button = 0;
++    let mut purge = FALSE;
++    if TaskDialogIndirect(&dialog, &mut button, null_mut(), &mut purge) < 0 {
++        return Err("无法打开卸载确认窗口");
++    }
++    Ok((button == IDOK).then_some(purge != FALSE))
++}
++
++unsafe fn copy_text(owner: HWND, text: &str) -> Result<(), &'static str> {
++    if text.is_empty() {
++        return Err("请先输入或生成密码");
++    }
++    let data = wide(text);
++    if OpenClipboard(owner) == 0 {
++        return Err("剪贴板正忙，请稍后重试");
++    }
++    let block = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
++    let mut copied = false;
++    if !block.is_null() {
++        let target = GlobalLock(block) as *mut u16;
++        if !target.is_null() {
++            target.copy_from_nonoverlapping(data.as_ptr(), data.len());
++            GlobalUnlock(block);
++            copied = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, block).is_null();
++        }
++        if !copied {
++            GlobalFree(block);
++        }
++    }
++    CloseClipboard();
++    if copied {
++        Ok(())
++    } else {
++        Err("无法写入剪贴板")
++    }
++}
++
++struct Form {
++    address: String,
++    port: String,
++    rules: String,
++}
++
++impl Form {
++    fn parse(&self) -> Result<NetworkUpdate, &'static str> {
++        network(&self.address, &self.port, &self.rules)
++    }
++}
++
++enum Job {
++    Service(i32),
++    Save(Form, String, bool),
++    Remove(bool),
++}
++
++impl Job {
++    fn execute(self) -> Result<&'static str, &'static str> {
++        use mini_install::*;
++        match self {
++            Self::Service(START) => start_service()
++                .map(|_| "服务已启动")
++                .map_err(|_| "启动失败，请检查配置和服务日志"),
++            Self::Service(STOP) => stop_service()
++                .map(|_| "服务已停止")
++                .map_err(|_| "停止服务失败"),
++            Self::Service(_) => restart_service()
++                .map(|_| "服务已重启")
++                .map_err(|_| "重启失败，请检查配置和服务日志"),
++            Self::Remove(purge) => uninstall(purge, false)
++                .map(|_| r"服务已卸载。退出后可按需手动删除 %ProgramFiles%\rustdesk-mini。")
++                .map_err(|_| "卸载失败，请检查服务状态及目录权限"),
++            Self::Save(form, password, installed) => {
++                let update = form.parse()?;
++                validate_password(installed, &password)?;
++                if service_status().map_err(|_| "无法查询服务")?.is_some() != installed {
++                    return Err("安装状态已改变，请重新打开配置窗口");
++                }
++                if !installed {
++                    install(update, &password, false, true)
++                        .map_err(|_| "安装或启动失败，请检查目录权限、配置及端口占用")?;
++                    return Ok("服务已安装并启动");
++                }
++                let cfg = read_config().map_err(|_| "无法读取原配置，请检查文件与权限")?;
++                let cfg = update_config(cfg, update, &password)
++                    .map_err(|_| "配置校验失败，请检查密码与网络设置")?;
++                save_config(&cfg).map_err(|_| "无法保存配置或设置访问权限")?;
++                restart_service().map_err(|_| "配置已保存，服务重启失败，请检查端口和服务日志")?;
++                Ok("配置已保存，服务已重启")
++            }
++        }
++    }
++}
++
++struct Snapshot {
++    installed: bool,
++    text: String,
++    form: Option<Form>,
++}
++
++fn poll(read_only: bool) -> io::Result<Snapshot> {
++    let state = mini_install::service_status()?;
++    let running = state == Some(ServiceState::Running);
++    let live = if running {
++        mini_ipc::query_status().ok()
++    } else {
++        None
++    };
++    let text = match state {
++        Some(ServiceState::Running) if live.is_none() => "运行中 - 等待连接状态".into(),
++        Some(ServiceState::StartPending) => "正在启动".into(),
++        Some(ServiceState::StopPending) => "正在停止".into(),
++        Some(ServiceState::Paused | ServiceState::PausePending | ServiceState::ContinuePending) => {
++            "服务已暂停或正在切换".into()
++        }
++        _ => status_text(
++            state.is_some(),
++            running,
++            live.as_ref().and_then(|s| s.active_peer_ip.as_deref()),
++        ),
++    };
++    let form = if read_only && state.is_some() {
++        live.map(|s| Form {
++            address: s.listen_addr,
++            port: s.port.to_string(),
++            rules: s.allowed_ips.join(", "),
++        })
++        .or_else(|| {
++            mini_install::public_network().map(|(ip, port, rules)| Form {
++                address: ip.to_string(),
++                port: port.to_string(),
++                rules: rules.join(", "),
++            })
++        })
++    } else {
++        None
++    };
++    Ok(Snapshot {
++        installed: state.is_some(),
++        text,
++        form,
++    })
++}
++
++enum Event {
++    Update(io::Result<Snapshot>),
++    Done(Result<&'static str, &'static str>),
++}
++
++fn worker(read_only: bool, jobs: mpsc::Receiver<Job>, events: mpsc::Sender<Event>) {
++    loop {
++        if events.send(Event::Update(poll(read_only))).is_err() {
++            break;
++        }
++        match jobs.recv_timeout(Duration::from_secs(2)) {
++            Ok(job) => {
++                if events.send(Event::Done(job.execute())).is_err() {
++                    break;
++                }
++            }
++            Err(mpsc::RecvTimeoutError::Disconnected) => break,
++            Err(mpsc::RecvTimeoutError::Timeout) => {}
++        }
++    }
++}
++
++// Keep the UI state in the message loop. Synchronous control notifications
++// can re-enter the window procedure while a form is being populated.
++unsafe extern "system" fn procedure(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
++    match msg {
++        WM_COMMAND => {
++            let id = LOWORD(wp as DWORD) as i32;
++            if HIWORD(wp as DWORD) == BN_CLICKED
++                || (id == RULES && HIWORD(wp as DWORD) == EN_CHANGE)
++            {
++                PostMessageW(hwnd, ACTION, id as usize, 0);
++            }
++        }
++        WM_CLOSE => {
++            PostMessageW(hwnd, ACTION, IDCANCEL as usize, 0);
++        }
++        WM_DPICHANGED => {
++            let bounds = &*(lp as *const RECT);
++            SetWindowPos(
++                hwnd,
++                null_mut(),
++                bounds.left,
++                bounds.top,
++                bounds.right - bounds.left,
++                bounds.bottom - bounds.top,
++                SWP_NOZORDER | SWP_NOACTIVATE,
++            );
++            PostMessageW(hwnd, ACTION, 0, 0);
++        }
++        WM_DESTROY => {
++            DeleteObject(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HGDIOBJ);
++            PostQuitMessage(0);
++        }
++        _ => return DefWindowProcW(hwnd, msg, wp, lp),
++    }
++    0
++}
++
++unsafe fn set(hwnd: HWND, id: i32, value: &str) {
++    SetWindowTextW(GetDlgItem(hwnd, id), wide(value).as_ptr());
++}
++
++unsafe fn get(hwnd: HWND, id: i32) -> String {
++    let control = GetDlgItem(hwnd, id);
++    let mut data = vec![0u16; GetWindowTextLengthW(control) as usize + 1];
++    let len = GetWindowTextW(control, data.as_mut_ptr(), data.len() as i32);
++    String::from_utf16_lossy(&data[..len as usize])
++}
++
++unsafe fn layout(hwnd: HWND, create: bool) -> Result<(), &'static str> {
++    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
++    let px = |n: i32| (n * dpi + 48) / 96;
++    let font = CreateFontW(
++        -px(15),
++        0,
++        0,
++        0,
++        FW_NORMAL,
++        0,
++        0,
++        0,
++        DEFAULT_CHARSET as u32,
++        0,
++        0,
++        CLEARTYPE_QUALITY as u32,
++        0,
++        wide("Microsoft YaHei UI").as_ptr(),
++    );
++    let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
++    SetWindowLongPtrW(hwnd, GWLP_USERDATA, font as isize);
++    let button = WS_TABSTOP | BS_PUSHBUTTON;
++    let edit = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
++    let label = SS_LEFT | SS_NOPREFIX;
++    let controls = [
++        (STATUS, "STATIC", "正在查询服务…", label, 18, 19, 335, 44),
++        (START, "BUTTON", "启动", button, 356, 14, 68, 30),
++        (STOP, "BUTTON", "停止", button, 431, 14, 68, 30),
++        (RESTART, "BUTTON", "重启", button, 506, 14, 68, 30),
++        (30, "BUTTON", "网络配置", BS_GROUPBOX, 16, 61, 560, 182),
++        (31, "STATIC", "监听地址", label, 32, 92, 84, 22),
++        (
++            ADDRESS,
++            "COMBOBOX",
++            "",
++            WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL,
++            120,
++            88,
++            253,
++            200,
++        ),
++        (32, "STATIC", "端口", label, 397, 92, 50, 22),
++        (PORT, "EDIT", "", edit, 451, 88, 108, 26),
++        (33, "STATIC", "源 IP / CIDR\n白名单", label, 32, 131, 85, 52),
++        (
++            RULES,
++            "EDIT",
++            "",
++            WS_BORDER | WS_TABSTOP | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL,
++            120,
++            128,
++            439,
++            70,
++        ),
++        (HINT, "STATIC", "", label, 120, 207, 440, 25),
++        (34, "BUTTON", "认证配置", BS_GROUPBOX, 16, 254, 560, 112),
++        (35, "STATIC", "永久密码", label, 32, 287, 84, 22),
++        (PASSWORD, "EDIT", "", edit | ES_PASSWORD, 120, 283, 225, 27),
++        (SHOW, "BUTTON", "显示", button, 352, 282, 57, 29),
++        (GENERATE, "BUTTON", "随机生成", button, 415, 282, 85, 29),
++        (COPY, "BUTTON", "复制", button, 506, 282, 54, 29),
++        (AUTH_HINT, "STATIC", "", label, 120, 323, 438, 28),
++        (
++            FIREWALL,
++            "BUTTON",
++            "复制防火墙命令",
++            button,
++            16,
++            386,
++            160,
++            36,
++        ),
++        (REMOVE, "BUTTON", "卸载服务", button, 187, 386, 110, 36),
++        (
++            SAVE,
++            "BUTTON",
++            "安装并启动",
++            button | BS_DEFPUSHBUTTON,
++            360,
++            386,
++            216,
++            36,
++        ),
++        (
++            ELEVATE,
++            "BUTTON",
++            "以管理员身份修改配置",
++            button,
++            360,
++            386,
++            216,
++            36,
++        ),
++    ];
++    for (id, class, title, style, x, y, w, h) in controls {
++        let child = if create {
++            CreateWindowExW(
++                0,
++                wide(class).as_ptr(),
++                wide(title).as_ptr(),
++                WS_CHILD | WS_VISIBLE | style,
++                px(x),
++                px(y),
++                px(w),
++                px(h),
++                hwnd,
++                id as HMENU,
++                GetModuleHandleW(null()),
++                null_mut(),
++            )
++        } else {
++            let control = GetDlgItem(hwnd, id);
++            MoveWindow(control, px(x), px(y), px(w), px(h), TRUE);
++            control
++        };
++        if child.is_null() {
++            return Err("无法创建配置控件");
++        }
++        SendMessageW(child, WM_SETFONT, font as usize, TRUE as isize);
++    }
++    if old != 0 {
++        DeleteObject(old as HGDIOBJ);
++    }
++    Ok(())
++}
++
++struct Window {
++    hwnd: HWND,
++    installed: bool,
++    read_only: bool,
++    busy: bool,
++    ready: bool,
++    addresses: Vec<Ipv4Addr>,
++    jobs: mpsc::Sender<Job>,
++}
++
++impl Window {
++    unsafe fn enable(&self) {
++        for id in [
++            START, STOP, RESTART, ADDRESS, PORT, RULES, PASSWORD, SHOW, GENERATE, COPY, SAVE,
++            REMOVE, FIREWALL,
++        ] {
++            let needs_service = matches!(id, START | STOP | RESTART | REMOVE);
++            let enabled = !self.busy
++                && !self.read_only
++                && (!needs_service || self.installed)
++                && (self.ready || needs_service);
++            EnableWindow(GetDlgItem(self.hwnd, id), enabled as BOOL);
++        }
++    }
++
++    unsafe fn populate(&mut self, form: Option<Form>) {
++        self.ready = form.is_some();
++        let form = form.unwrap_or(Form {
++            address: String::new(),
++            port: String::new(),
++            rules: String::new(),
++        });
++        for (id, value) in [
++            (ADDRESS, form.address),
++            (PORT, form.port),
++            (RULES, form.rules),
++        ] {
++            if get(self.hwnd, id) != value {
++                set(self.hwnd, id, &value);
++            }
++        }
++        self.hint();
++    }
++
++    unsafe fn hint(&self) {
++        let text = if !self.ready {
++            "暂无网络配置，请以管理员身份检查配置文件"
++        } else if get(self.hwnd, RULES).trim().is_empty() {
++            "未限制来源 IP，仅依赖密码与防火墙防护"
++        } else {
++            "多个来源请用逗号或换行分隔"
++        };
++        set(self.hwnd, HINT, text);
++    }
++
++    unsafe fn initialize(&mut self) {
++        let hwnd = self.hwnd;
++        set(hwnd, PASSWORD, "");
++        self.show_password(false);
++        ShowWindow(
++            GetDlgItem(hwnd, SAVE),
++            if self.read_only { SW_HIDE } else { SW_SHOW },
++        );
++        ShowWindow(
++            GetDlgItem(hwnd, ELEVATE),
++            if self.read_only { SW_SHOW } else { SW_HIDE },
++        );
++        set(
++            hwnd,
++            SAVE,
++            if self.installed {
++                "保存并重启服务"
++            } else {
++                "安装并启动"
++            },
++        );
++        set(
++            hwnd,
++            AUTH_HINT,
++            if self.read_only {
++                "只读模式，无法查看或修改密码"
++            } else if self.installed {
++                "留空沿用现有永久密码，填写新密码即可替换"
++            } else {
++                "首次安装必须设置永久密码"
++            },
++        );
++        let form = if self.read_only {
++            None
++        } else if self.installed {
++            mini_install::read_config().ok().map(|cfg| Form {
++                address: cfg.network.listen_addr.to_string(),
++                port: cfg.network.port.to_string(),
++                rules: cfg.network.allowed_ips.join(", "),
++            })
++        } else {
++            Some(Form {
++                address: default_address(&self.addresses).to_string(),
++                port: "21118".into(),
++                rules: String::new(),
++            })
++        };
++        self.populate(form);
++        self.enable();
++    }
++
++    unsafe fn show_password(&self, visible: bool) {
++        let field = GetDlgItem(self.hwnd, PASSWORD);
++        SendMessageW(
++            field,
++            EM_SETPASSWORDCHAR as UINT,
++            if visible { 0 } else { '●' as usize },
++            0,
++        );
++        InvalidateRect(field, null(), TRUE);
++        set(self.hwnd, SHOW, if visible { "隐藏" } else { "显示" });
++    }
++
++    unsafe fn action(&mut self, id: i32) -> Result<(), &'static str> {
++        let hwnd = self.hwnd;
++        if id == 0 {
++            return layout(hwnd, false);
++        }
++        if self.busy {
++            return Ok(());
++        }
++        if id == IDCANCEL || (id == ELEVATE && self.read_only && elevate(hwnd)?) {
++            DestroyWindow(hwnd);
++            return Ok(());
++        }
++        if self.read_only || IsWindowEnabled(GetDlgItem(hwnd, id)) == FALSE {
++            return Ok(());
++        }
++        let form = || Form {
++            address: get(hwnd, ADDRESS),
++            port: get(hwnd, PORT),
++            rules: get(hwnd, RULES),
++        };
++        let job = match id {
++            START | STOP | RESTART => Job::Service(id),
++            SAVE => Job::Save(form(), get(hwnd, PASSWORD), self.installed),
++            REMOVE => match confirm_removal(hwnd)? {
++                Some(purge) => Job::Remove(purge),
++                None => return Ok(()),
++            },
++            _ => {
++                match id {
++                    RULES => self.hint(),
++                    SHOW => self.show_password(get(hwnd, SHOW) == "显示"),
++                    GENERATE => {
++                        set(hwnd, PASSWORD, &random_password()?);
++                        self.show_password(true);
++                    }
++                    COPY => {
++                        copy_text(hwnd, &get(hwnd, PASSWORD))?;
++                        message(hwnd, "密码已复制", MB_ICONINFORMATION);
++                    }
++                    FIREWALL => {
++                        let net = form().parse()?;
++                        let commands = mini_install::generate_firewall_commands(
++                            net.listen_addr.unwrap(),
++                            net.port.unwrap(),
++                            &net.allowed_ips.unwrap(),
++                        )
++                        .map_err(|_| "无法生成防火墙命令")?;
++                        copy_text(hwnd, &commands)?;
++                        message(
++                            hwnd,
++                            "已复制入站放行与出站阻断命令，请在管理员 PowerShell 中确认后执行。",
++                            MB_ICONINFORMATION,
++                        );
++                    }
++                    _ => {}
++                }
++                return Ok(());
++            }
++        };
++        self.jobs
++            .send(job)
++            .map_err(|_| "后台任务已退出，请重新打开窗口")?;
++        self.busy = true;
++        self.enable();
++        set(hwnd, STATUS, "正在处理，请稍候…");
++        Ok(())
++    }
++
++    unsafe fn event(&mut self, event: Event) {
++        let hwnd = self.hwnd;
++        match event {
++            Event::Done(result) => {
++                self.busy = false;
++                self.enable();
++                match result {
++                    Ok(text) => {
++                        set(hwnd, PASSWORD, "");
++                        self.show_password(false);
++                        message(hwnd, text, MB_ICONINFORMATION);
++                    }
++                    Err(error) => message(hwnd, error, MB_ICONERROR),
++                }
++            }
++            Event::Update(_) if self.busy => {}
++            Event::Update(Err(_)) => set(hwnd, STATUS, "无法查询服务状态"),
++            Event::Update(Ok(snapshot)) => {
++                set(hwnd, STATUS, &snapshot.text);
++                if self.installed != snapshot.installed {
++                    self.installed = snapshot.installed;
++                    self.initialize();
++                }
++                if self.read_only {
++                    self.populate(snapshot.form);
++                }
++            }
++        }
++    }
++}
++
++unsafe fn open() -> Result<(), &'static str> {
++    let installed = mini_install::service_status()
++        .map_err(|_| "无法查询服务，请检查服务管理权限")?
++        .is_some();
++    let access = mode(installed, mini_host::is_current_process_admin());
++    if access == Mode::Elevate {
++        elevate(null_mut())?;
++        return Ok(());
++    }
++
++    let class = wide("RustDeskMiniSetupWindow");
++    let mut wc: WNDCLASSW = mem::zeroed();
++    wc.hInstance = GetModuleHandleW(null());
++    wc.lpfnWndProc = Some(procedure);
++    wc.lpszClassName = class.as_ptr();
++    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
++    wc.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
++    if RegisterClassW(&wc) == 0 {
++        return Err("无法注册配置窗口");
++    }
++    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
++    let read_only = access == Mode::ReadOnly;
++    let title = if read_only {
++        "RustDesk Mini 受控端 · 只读状态"
++    } else {
++        "RustDesk Mini 受控端配置"
++    };
++    let hwnd = CreateWindowExW(
++        0,
++        class.as_ptr(),
++        wide(title).as_ptr(),
++        style,
++        CW_USEDEFAULT,
++        CW_USEDEFAULT,
++        600,
++        480,
++        null_mut(),
++        null_mut(),
++        wc.hInstance,
++        null_mut(),
++    );
++    if hwnd.is_null() {
++        return Err("无法打开配置窗口");
++    }
++    let dpi = GetDpiForWindow(hwnd).max(96);
++    let mut rect = RECT {
++        left: 0,
++        top: 0,
++        right: 592 * dpi as i32 / 96,
++        bottom: 442 * dpi as i32 / 96,
++    };
++    AdjustWindowRectExForDpi(&mut rect, style, FALSE, 0, dpi);
++    SetWindowPos(
++        hwnd,
++        null_mut(),
++        0,
++        0,
++        rect.right - rect.left,
++        rect.bottom - rect.top,
++        SWP_NOMOVE | SWP_NOZORDER,
++    );
++    layout(hwnd, true)?;
++    let mut addresses = Vec::new();
++    if !read_only {
++        addresses = mini_install::active_ipv4_addresses().unwrap_or_default();
++        for ip in addresses
++            .iter()
++            .copied()
++            .chain([Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST])
++        {
++            SendDlgItemMessageW(
++                hwnd,
++                ADDRESS,
++                CB_ADDSTRING,
++                0,
++                wide(&ip.to_string()).as_ptr() as LPARAM,
++            );
++        }
++    }
++    let (jobs, receiver) = mpsc::channel();
++    let (sender, events) = mpsc::channel();
++    let mut window = Window {
++        hwnd,
++        installed,
++        read_only,
++        busy: false,
++        ready: false,
++        addresses,
++        jobs,
++    };
++    window.initialize();
++    if SetTimer(hwnd, 1, 150, None) == 0 {
++        return Err("无法启动状态刷新");
++    }
++    thread::spawn(move || worker(read_only, receiver, sender));
++    ShowWindow(hwnd, SW_SHOWNORMAL);
++    let mut msg: MSG = mem::zeroed();
++    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
++        if msg.hwnd == hwnd && msg.message == ACTION {
++            if let Err(error) = window.action(msg.wParam as i32) {
++                message(hwnd, error, MB_ICONWARNING);
++            }
++        } else if msg.hwnd == hwnd && msg.message == WM_TIMER {
++            for event in events.try_iter() {
++                window.event(event);
++            }
++        } else if IsDialogMessageW(hwnd, &mut msg) == FALSE {
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++    }
++    Ok(())
++}
++
++pub fn run() -> ExitCode {
++    unsafe {
++        match open() {
++            Ok(()) => ExitCode::SUCCESS,
++            Err(error) => {
++                message(null_mut(), error, MB_ICONERROR);
++                ExitCode::FAILURE
++            }
++        }
++    }
++}
+diff --git a/src/mini_host.rs b/src/mini_host.rs
+index 3d6213b..0fefc3e 100644
+--- a/src/mini_host.rs
++++ b/src/mini_host.rs
+@@ -119,19 +119,7 @@ fn parse_deployment(args: &[String]) -> Result<HostCliCommand, String> {
+ 
+ #[cfg(windows)]
+ pub fn run_default_entry() -> ExitCode {
+-    use windows::{
+-        core::w,
+-        Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK},
+-    };
+-    unsafe {
+-        MessageBoxW(
+-            None,
+-            w!("请在终端中运行 rustdesk-mini-host.exe --help 查看安装和管理命令。"),
+-            w!("RustDesk Mini Host"),
+-            MB_OK,
+-        );
+-    }
+-    ExitCode::SUCCESS
++    crate::mini_gui::run()
+ }
+ 
+ #[cfg(windows)]
+@@ -614,6 +602,8 @@ pub fn run_headless_server() -> io::Result<()> {
+     }
+     hbb_common::init_log(false, "mini-host-server");
+     let cfg = mini_config::check_config_and_acl()?;
++    #[cfg(windows)]
++    crate::mini_install::publish_network(&cfg);
+     let tracker = mini_ipc::global_tracker();
+     tracker.set_network_info(&cfg);
+ 
+diff --git a/src/mini_install/windows_install.rs b/src/mini_install/windows_install.rs
+index 62eb4c1..bc9f845 100644
+--- a/src/mini_install/windows_install.rs
++++ b/src/mini_install/windows_install.rs
+@@ -120,6 +120,31 @@ pub fn read_config() -> io::Result<MiniConfig> {
+     mini_config::read(&mini_config::config_path())
+ }
+ 
++// Only the three public GetStatus fields survive a service stop. SCM removes
++// this value with the service. Never serialize MiniConfig into this key.
++const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\RustDeskMiniSvc";
++
++pub(crate) fn publish_network(cfg: &MiniConfig) {
++    use winreg::{enums::*, RegKey};
++    let net = &cfg.network;
++    if let Ok(key) =
++        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(SERVICE_KEY, KEY_SET_VALUE)
++    {
++        if let Ok(json) = serde_json::to_string(&(net.listen_addr, net.port, &net.allowed_ips)) {
++            let _ = key.set_value("MiniNetwork", &json);
++        }
++    }
++}
++
++pub(crate) fn public_network() -> Option<(std::net::IpAddr, u16, Vec<String>)> {
++    use winreg::{enums::*, RegKey};
++    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
++        .open_subkey(SERVICE_KEY)
++        .ok()?;
++    let json: String = key.get_value("MiniNetwork").ok()?;
++    serde_json::from_str(&json).ok()
++}
++
+ pub fn save_config(cfg: &MiniConfig) -> io::Result<()> {
+     check_paths()?;
+     let path = mini_config::config_path();
+@@ -128,7 +153,9 @@ pub fn save_config(cfg: &MiniConfig) -> io::Result<()> {
+     private_acl(dir, true)?;
+     mini_config::write(&path, cfg)?;
+     private_acl(&path, false)?;
+-    mini_config::check_config_and_acl().map(|_| ())
++    mini_config::check_config_and_acl()?;
++    publish_network(cfg);
++    Ok(())
+ }
+ 
+ fn scm_error(error: windows_service::Error) -> io::Error {
+@@ -380,6 +407,7 @@ pub fn install(
+     copy_host(&exe)?;
+     save_config(&cfg)?;
+     register_service(exe)?;
++    publish_network(&cfg);
+     if start {
+         start_service()?;
+     }
+diff --git a/src/mini_tray.rs b/src/mini_tray.rs
+index 6231ba2..40e2ff7 100644
+--- a/src/mini_tray.rs
++++ b/src/mini_tray.rs
+@@ -5,13 +5,14 @@
+ //!
+ //! Strictly enforces `SCOPE.1.1.1`:
+ //! - Displays read-only connection status (Idle gray icon vs Connected bright icon + peer IP)
+-//! - Exposes ONLY ONE actionable command: `Disconnect Active Session`
++//! - Opens the standalone status window locally. IPC only controls disconnection.
+ //! - Strictly FORBIDS quitting/stopping the service or modifying password/port/whitelist.
+ 
+ use crate::mini_ipc::{HostState, HostStatus};
+ use std::io;
+ 
+ pub const IDM_STATUS_LABEL: u32 = 1001;
++pub const IDM_SETUP: u32 = 1003;
+ pub const IDM_DISCONNECT: u32 = 1002;
+ pub const MAX_WIN32_TOOLTIP_CHARS: usize = 127;
+ 
+@@ -41,25 +42,19 @@ pub fn icon_kind_for_status(status: Option<&HostStatus>) -> TrayIconKind {
+ pub fn format_tray_tooltip(status: Option<&HostStatus>) -> String {
+     let raw = match status {
+         Some(s) if s.state == HostState::Connected => {
+-            let peer = s.active_peer_ip.as_deref().unwrap_or("unknown");
+-            format!("RustDesk Mini Host - Connected ({peer})")
++            let peer = s.active_peer_ip.as_deref().unwrap_or("未知");
++            format!("RustDesk Mini 受控端 - 已接入 ({peer})")
+         }
+-        Some(s) => format!("RustDesk Mini Host - Idle ({}:{})", s.listen_addr, s.port),
+-        None => "RustDesk Mini Host - Service unavailable".to_owned(),
++        Some(s) => format!("RustDesk Mini 受控端 - 空闲 ({}:{})", s.listen_addr, s.port),
++        None => "RustDesk Mini 受控端 - 服务未连接".to_owned(),
+     };
+     raw.chars().take(MAX_WIN32_TOOLTIP_CHARS).collect()
+ }
+ 
+-/// Builds the strictly scoped context menu items:
+-/// 1. Disabled read-only status header
+-/// 2. Separator
+-/// 3. Single actionable item: Disconnect Active Session (enabled only when connected & permitted)
+-///
+-/// Never includes Exit / Stop Service / Settings / Password / Whitelist items.
+ pub fn build_tray_menu(status: Option<&HostStatus>) -> Vec<TrayMenuItem> {
+     let status_label = match status {
+         Some(s) if s.state == HostState::Connected => {
+-            let peer = s.active_peer_ip.as_deref().unwrap_or("unknown");
++            let peer = s.active_peer_ip.as_deref().unwrap_or("未知");
+             format!("已接入: {peer}")
+         }
+         Some(s) => format!("空闲监听: {}:{}", s.listen_addr, s.port),
+@@ -84,10 +79,16 @@ pub fn build_tray_menu(status: Option<&HostStatus>) -> Vec<TrayMenuItem> {
+         },
+         TrayMenuItem {
+             id: IDM_DISCONNECT,
+-            label: "断开当前连接 (Disconnect)".to_owned(),
++            label: "断开当前连接".to_owned(),
+             enabled: can_disconnect,
+             is_separator: false,
+         },
++        TrayMenuItem {
++            id: IDM_SETUP,
++            label: "查看状态 / 配置…".to_owned(),
++            enabled: true,
++            is_separator: false,
++        },
+     ]
+ }
+ 
+@@ -135,7 +136,7 @@ mod windows_impl {
+         PostQuitMessage, RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+         ICONINFO, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+         TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+-        WM_ENDSESSION, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
++        WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
+     };
+ 
+     const TRAY_MUTEX_NAME: &str = r"Local\RustDeskMiniHostTray";
+@@ -270,6 +271,33 @@ mod windows_impl {
+         DestroyMenu(menu);
+     }
+ 
++    unsafe fn open_setup(hwnd: HWND) {
++        use std::os::windows::ffi::OsStrExt;
++        use std::ptr::null;
++        use winapi::um::{shellapi::ShellExecuteW, winuser::*};
++        if let Ok(exe) = std::env::current_exe() {
++            let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
++            if ShellExecuteW(
++                hwnd,
++                to_wide("open").as_ptr(),
++                path.as_ptr(),
++                null(),
++                null(),
++                SW_SHOWNORMAL,
++            ) as isize
++                > 32
++            {
++                return;
++            }
++        }
++        MessageBoxW(
++            hwnd,
++            to_wide("无法打开配置窗口").as_ptr(),
++            to_wide("RustDesk Mini").as_ptr(),
++            MB_ICONERROR,
++        );
++    }
++
+     unsafe extern "system" fn wnd_proc(
+         hwnd: HWND,
+         msg: UINT,
+@@ -283,14 +311,18 @@ mod windows_impl {
+             }
+             WM_TRAY_CALLBACK => {
+                 let event = lparam as UINT;
+-                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
++                if event == WM_LBUTTONDBLCLK {
++                    open_setup(hwnd);
++                } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                     show_context_menu(hwnd);
+                 }
+                 0
+             }
+             WM_COMMAND => {
+                 let cmd_id = LOWORD(wparam as DWORD) as u32;
+-                if cmd_id == IDM_DISCONNECT {
++                if cmd_id == IDM_SETUP {
++                    open_setup(hwnd);
++                } else if cmd_id == IDM_DISCONNECT {
+                     let hwnd_val = hwnd as usize;
+                     std::thread::spawn(move || {
+                         let _ = mini_ipc::disconnect_active_session();
+@@ -472,7 +504,7 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn tray_menu_is_strictly_read_only_plus_single_disconnect_action() {
++    fn tray_only_opens_setup_and_disconnects() {
+         let idle = HostStatus {
+             state: HostState::Idle,
+             active_peer_ip: None,
+@@ -488,7 +520,9 @@ mod tests {
+             .iter()
+             .filter(|i| !i.is_separator && i.id != IDM_STATUS_LABEL)
+             .collect();
+-        assert_eq!(actionable.len(), 1);
++        assert_eq!(actionable.len(), 2);
++        assert_eq!(actionable[1].id, IDM_SETUP);
++        assert!(actionable[1].enabled);
+         assert_eq!(actionable[0].id, IDM_DISCONNECT);
+         assert!(!actionable[0].enabled);
+ 
+@@ -503,15 +537,20 @@ mod tests {
+             .iter()
+             .filter(|i| !i.is_separator && i.id != IDM_STATUS_LABEL)
+             .collect();
+-        assert_eq!(actionable.len(), 1);
++        assert_eq!(actionable.len(), 2);
++        assert_eq!(actionable[1].id, IDM_SETUP);
++        assert!(actionable[1].enabled);
+         assert_eq!(actionable[0].id, IDM_DISCONNECT);
+         assert!(actionable[0].enabled);
+ 
+-        // Verify NO quit / stop / settings / password items exist in any state.
++        // Verify NO quit / stop / password items exist in any state.
+         for menu in [idle_menu, conn_menu, build_tray_menu(None)] {
+             for item in menu {
+                 let lower = item.label.to_ascii_lowercase();
+-                for forbidden in ["quit", "exit", "stop", "password", "setting", "config", "退出", "停止", "设置", "密码"] {
++                for forbidden in [
++                    "quit", "exit", "stop", "password", "setting", "config", "退出", "停止",
++                    "设置", "密码",
++                ] {
+                     assert!(
+                         !lower.contains(forbidden),
+                         "forbidden tray menu label '{}' contains '{}'",
+@@ -528,7 +567,7 @@ mod tests {
+         let idle = HostStatus::default();
+         assert_eq!(icon_kind_for_status(Some(&idle)), TrayIconKind::Idle);
+         assert_eq!(icon_kind_for_status(None), TrayIconKind::Unavailable);
+-        assert!(format_tray_tooltip(Some(&idle)).contains("Idle"));
++        assert!(format_tray_tooltip(Some(&idle)).contains("空闲"));
+ 
+         let conn = HostStatus {
+             state: HostState::Connected,

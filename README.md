@@ -4,7 +4,7 @@
 
 本仓库不 Fork 庞大上游历史，采用 **上游版本锁定 (`upstream.env`) + 双层有序 Git Patch 队列 (`patches/`) + CI 静态零外联门禁 (`scripts/audit-zero-outbound.py`) + GitHub Actions 在线编译** 的构建模式，产出：
 
-- **纯受控端（Headless Host）**：`rustdesk-mini-host.exe`（Windows SYSTEM 服务 + 极简 Win32 只读托盘，无 Flutter）
+- **纯受控端（Headless Host）**：`rustdesk-mini-host.exe`（Windows SYSTEM 服务、原生 Win32 配置窗口和托盘）
 - **精简控制端（Viewer Client）**：`rustdesk-mini-client.exe`（外科手术式精简的 Flutter Viewer，支持 `--connect ip:port`）
 
 ## 目录结构
@@ -128,9 +128,20 @@ Host 取 `target/release/rustdesk-mini-host.exe`。Client 由 CMake 自动安装
 
 ## Windows 绿色部署
 
+1. 解压 Host 包，双击 `rustdesk-mini-host.exe`。首次安装时接受 UAC 提权，窗口会预选第一个活跃的内网 IPv4，找不到时使用 `127.0.0.1`。确认监听地址与端口（默认 `21118`）。
+2. 用逗号或换行填写允许接入的源 IP 或 CIDR，例如 `10.0.6.1/32`。留空会允许任意来源尝试认证。输入永久密码，或点击「随机生成」后复制保存。
+3. 点击「安装并启动」。点击「复制防火墙命令」可按当前表单生成入站放行和出站阻断规则，审核后在管理员 PowerShell 中手动执行。
+4. 再次双击程序、双击托盘图标或选择「查看状态 / 配置…」即可查看服务、连接与网络配置。普通用户点击「以管理员身份修改配置」并通过 UAC 后可编辑。密码留空沿用原密码，点击「保存并重启服务」使修改生效。
+
+「卸载服务」默认保留配置。勾选删除选项会清除配置与密钥。退出程序后可手动删除 `%ProgramFiles%\rustdesk-mini`。Mini 的用户数据位于 `%AppData%\RustDeskMini\`，与原版 RustDesk 分目录共存。
+
+### 运维自动化
+
+在管理员权限下使用 `rustdesk-mini-host.exe --install --listen 10.0.6.2 --port 21118 --allowed-ips 10.0.6.1/32 --password-stdin --start` 静默安装并启动，从标准输入传入一行密码。升级时可省略 `--password-stdin` 沿用密码。使用 `rustdesk-mini-host.exe --uninstall` 静默卸载服务，按需追加 `--purge-config` 清除配置。自动化调用需等待进程退出并检查退出码。
+
 将 Host 包解压到独立目录，在该目录打开管理员 PowerShell（兼容 Windows PowerShell 5.1 与 PowerShell 7+），执行 `.\install-host-service.ps1`。首次安装按提示设置永久密码，空哈希无法通过 `--check-config`。程序安装到 `%ProgramFiles%\rustdesk-mini`，配置在 `%ProgramData%\rustdesk-mini\config.toml`，仅 SYSTEM 与 Administrators 可访问。升级会停止服务并保留配置，`-ForceConfig` 会覆盖配置并要求重设密码。
 
-服务设为自动启动，安装结束时保持停止。默认只监听回环地址。远程使用前，将 `listen_addr` 改为实际内网 IP，将 `allowed_ips` 限制为桥接机地址。按实际地址调整安装脚本输出的防火墙命令，首次部署示例如下。确认网络配置文件适用，并检查是否已有更宽泛的入站规则。
+脚本将服务设为自动启动，安装结束时保持停止。默认只监听回环地址。远程使用前，将 `listen_addr` 改为实际内网 IP，将 `allowed_ips` 限制为桥接机地址。按实际地址调整安装脚本输出的防火墙命令，首次部署示例如下。确认网络配置文件适用，并检查是否已有更宽泛的入站规则。
 
 ```powershell
 $exe = "$env:ProgramFiles\rustdesk-mini\rustdesk-mini-host.exe"
