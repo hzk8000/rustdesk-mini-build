@@ -11,7 +11,7 @@ index 4a31e58..609b96e 100644
 +#[cfg(not(windows))]
 +const DEFAULT_APP_NAME: &str = "RustDesk";
  const CONFIG_STORE_LOG_INTERVAL: Duration = Duration::from_secs(30);
- 
+
  #[cfg(target_os = "macos")]
 @@ -68,7 +72,7 @@ lazy_static::lazy_static! {
      static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
@@ -39,9 +39,9 @@ index 4a31e58..609b96e 100644
          #[cfg(not(windows))]
          {
 @@ -3092,6 +3089,38 @@ mod tests {
- 
+
      static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
- 
+
 +    #[cfg(windows)]
 +    #[test]
 +    fn mini_windows_paths() {

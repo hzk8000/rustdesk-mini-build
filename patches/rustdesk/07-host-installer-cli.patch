@@ -19,7 +19,7 @@ index 30e486a..db60c9c 100644
 @@ -90,7 +90,37 @@ fn install_android_deps() {
      println!("cargo:rustc-link-lib=OpenSLES");
  }
- 
+
 +fn host_manifest() {
 +    println!("cargo:rerun-if-changed=res/mini-host.manifest");
 +    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -138,7 +138,7 @@ index 64c356a..9497753 100644
 @@ -80,7 +80,7 @@ fn normalize(ip: IpAddr) -> IpAddr {
      }
  }
- 
+
 -fn parse_rule(rule: &str) -> Option<(IpAddr, u8)> {
 +pub(crate) fn parse_rule(rule: &str) -> Option<(IpAddr, u8)> {
      let (addr, prefix) = match rule.trim().split_once('/') {
@@ -146,7 +146,7 @@ index 64c356a..9497753 100644
          None => (rule.trim(), None),
 @@ -197,7 +197,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
  }
- 
+
  impl MiniConfig {
 -    fn validate(&self) -> io::Result<()> {
 +    pub(crate) fn validate(&self) -> io::Result<()> {
@@ -156,12 +156,12 @@ index 64c356a..9497753 100644
 @@ -226,7 +226,7 @@ pub fn config_path() -> PathBuf {
      root.join("rustdesk-mini").join("config.toml")
  }
- 
+
 -fn read(path: &Path) -> io::Result<MiniConfig> {
 +pub(crate) fn read(path: &Path) -> io::Result<MiniConfig> {
      toml::from_str(&fs::read_to_string(path)?).map_err(|_| invalid("Invalid mini configuration"))
  }
- 
+
 @@ -243,8 +243,12 @@ pub fn set_password_in_config(password: &str) -> io::Result<()> {
          result => result?,
      };
@@ -176,9 +176,21 @@ index 64c356a..9497753 100644
      let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
      let mut options = fs::OpenOptions::new();
      options.create_new(true).write(true);
-@@ -267,7 +271,7 @@ pub fn set_password_in_config(password: &str) -> io::Result<()> {
+@@ -260,7 +264,11 @@ pub fn set_password_in_config(password: &str) -> io::Result<()> {
+         file.write_all(data.as_bytes())?;
+         file.sync_all()?;
+         drop(file);
+         #[cfg(windows)]
++        if crate::mini_host::is_current_process_admin() {
++            crate::mini_install::private_acl(&tmp, false)?;
++        }
++        #[cfg(windows)]
+         return replace_file(&tmp, &path);
+         #[cfg(not(windows))]
+         fs::rename(&tmp, &path)
+@@ -285,7 +293,7 @@ pub(crate) fn replace_file(tmp: &Path, target: &Path) -> io::Result<()> {
  }
- 
+
  #[cfg(windows)]
 -fn verify_windows_acl(path: &Path) -> io::Result<()> {
 +pub(crate) fn verify_windows_acl(path: &Path) -> io::Result<()> {
@@ -190,7 +202,7 @@ index 588251e..3d6213b 100644
 --- a/src/mini_host.rs
 +++ b/src/mini_host.rs
 @@ -38,17 +38,169 @@ pub fn set_headless_host(enabled: bool) {
- 
+
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub enum HostCliCommand {
 +    Install(InstallOptions),
@@ -214,7 +226,7 @@ index 588251e..3d6213b 100644
      Help,
      Version,
  }
- 
+
 +#[derive(Debug, Clone, Default, PartialEq, Eq)]
 +pub struct InstallOptions {
 +    pub network: crate::mini_install::NetworkUpdate,
@@ -398,7 +410,7 @@ index 588251e..3d6213b 100644
    rustdesk-mini-host --tray\n\
 @@ -367,18 +529,45 @@ fn read_interactive_password_no_echo() -> io::Result<String> {
          && unsafe { SetConsoleMode(handle, old_mode & !ENABLE_ECHO_INPUT) != 0 };
- 
+
      let mut line = String::new();
 +    if !echo_disabled {
 +        return Err(io::Error::new(
@@ -407,7 +419,7 @@ index 588251e..3d6213b 100644
 +        ));
 +    }
      let res = io::stdin().read_line(&mut line);
- 
+
 -    if echo_disabled {
 -        unsafe {
 -            SetConsoleMode(handle, old_mode);
@@ -420,7 +432,7 @@ index 588251e..3d6213b 100644
      res?;
      Ok(line.trim_end_matches(['\r', '\n']).to_owned())
  }
- 
+
 +#[cfg(windows)]
 +fn prompt_password() -> io::Result<String> {
 +    eprint!("Enter permanent password: ");
@@ -475,7 +487,7 @@ index 588251e..3d6213b 100644
      }
 @@ -480,6 +652,15 @@ pub fn main_entry() -> ExitCode {
      };
- 
+
      match cmd {
 +        HostCliCommand::Install(_) | HostCliCommand::Uninstall { .. } => {
 +            match run_deployment(cmd) {
@@ -492,7 +504,7 @@ index 588251e..3d6213b 100644
 @@ -610,6 +791,54 @@ mod tests {
          assert!(parse_cli_args(["--set-password", "--bogus"]).is_err());
      }
- 
+
 +    #[test]
 +    fn deployment_flags_are_strict_and_redact_errors() {
 +        let cmd = parse_cli_args([
@@ -695,7 +707,7 @@ new file mode 100644
 index 0000000..62eb4c1
 --- /dev/null
 +++ b/src/mini_install/windows_install.rs
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,468 @@
 +use super::{mini_config, update_config, MiniConfig, NetworkUpdate};
 +use crate::mini_host::{is_current_process_admin, MINI_HOST_SERVICE_NAME};
 +use std::{
@@ -769,7 +781,7 @@ index 0000000..62eb4c1
 +    Ok(())
 +}
 +
-+fn private_acl(path: &Path, directory: bool) -> io::Result<()> {
++pub(crate) fn private_acl(path: &Path, directory: bool) -> io::Result<()> {
 +    check_path(path)?;
 +    let sddl = if directory {
 +        w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
@@ -806,6 +818,7 @@ index 0000000..62eb4c1
 +        mini_config::verify_windows_acl(&dir)?;
 +        let file = dir.join("config.toml");
 +        fs::write(&file, "")?;
++        assert!(mini_config::verify_windows_acl(&file).is_err());
 +        private_acl(&file, false)?;
 +        mini_config::verify_windows_acl(&file)
 +    })();
@@ -1044,7 +1057,7 @@ index 0000000..62eb4c1
 +        // SCM reports Stopped just before the process releases its image.
 +        let deadline = Instant::now() + Duration::from_secs(5);
 +        loop {
-+            match fs::rename(&tmp, exe) {
++            match mini_config::replace_file(&tmp, exe) {
 +                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && Instant::now() < deadline => {
 +                    thread::sleep(Duration::from_millis(100))
 +                }

@@ -5,7 +5,7 @@ index c97601e..4476f47 100644
 @@ -1399,6 +1399,10 @@ pub fn read_custom_client(config: &str) {
          return;
      };
- 
+
 +    // Windows Mini must keep the same profile and IPC identity in every process.
 +    #[cfg(windows)]
 +    data.remove("app-name");

@@ -259,7 +259,7 @@ new file mode 100644
 index 0000000..64c356a
 --- /dev/null
 +++ b/src/mini_config.rs
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,570 @@
 +use ring::{
 +    pbkdf2,
 +    rand::{SecureRandom, SystemRandom},
@@ -520,12 +520,29 @@ index 0000000..64c356a
 +        file.write_all(data.as_bytes())?;
 +        file.sync_all()?;
 +        drop(file);
++        #[cfg(windows)]
++        return replace_file(&tmp, &path);
++        #[cfg(not(windows))]
 +        fs::rename(&tmp, &path)
 +    })();
 +    if result.is_err() {
 +        let _ = fs::remove_file(tmp);
 +    }
 +    result
++}
++
++#[cfg(windows)]
++pub(crate) fn replace_file(tmp: &Path, target: &Path) -> io::Result<()> {
++    use std::os::windows::ffi::OsStrExt;
++    use winapi::um::winbase::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
++
++    let tmp: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
++    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
++    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
++    if unsafe { MoveFileExW(tmp.as_ptr(), target.as_ptr(), flags) } == 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
 +}
 +
 +#[cfg(windows)]
@@ -536,7 +553,8 @@ index 0000000..64c356a
 +    use windows::Win32::Foundation::{LocalFree, HLOCAL};
 +    use windows::Win32::Security::{
 +        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-+        GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
++        GetAce, GetSecurityDescriptorControl, IsWellKnownSid, WinBuiltinAdministratorsSid,
++        WinLocalSystemSid, INHERITED_ACE, SE_DACL_PROTECTED,
 +        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
 +        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 +    };
@@ -590,6 +608,13 @@ index 0000000..64c356a
 +        )));
 +    }
 +
++    let mut control = 0;
++    let mut revision = 0;
++    unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) }?;
++    if control & SE_DACL_PROTECTED.0 == 0 {
++        return Err(invalid(format!("Unprotected DACL on {}", path.display())));
++    }
++
 +    let is_system = |sid: PSID| unsafe { IsWellKnownSid(sid, WinLocalSystemSid).as_bool() };
 +    let is_admins =
 +        |sid: PSID| unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool() };
@@ -614,6 +639,9 @@ index 0000000..64c356a
 +            ))
 +        })?;
 +        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
++        if header.AceFlags & INHERITED_ACE.0 as u8 != 0 {
++            return Err(invalid(format!("Inherited ACE on {}", path.display())));
++        }
 +        if header.AceType != ACCESS_ALLOWED_ACE_TYPE_U8
 +            || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
 +        {

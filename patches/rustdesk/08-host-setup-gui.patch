@@ -208,7 +208,7 @@ new file mode 100644
 index 0000000..f053175
 --- /dev/null
 +++ b/src/mini_gui/win32.rs
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,789 @@
 +use super::*;
 +use crate::{mini_host, mini_ipc};
 +use std::{
@@ -376,17 +376,13 @@ index 0000000..f053175
 +                if service_status().map_err(|_| "无法查询服务")?.is_some() != installed {
 +                    return Err("安装状态已改变，请重新打开配置窗口");
 +                }
-+                if !installed {
-+                    install(update, &password, false, true)
-+                        .map_err(|_| "安装或启动失败，请检查目录权限、配置及端口占用")?;
-+                    return Ok("服务已安装并启动");
-+                }
-+                let cfg = read_config().map_err(|_| "无法读取原配置，请检查文件与权限")?;
-+                let cfg = update_config(cfg, update, &password)
-+                    .map_err(|_| "配置校验失败，请检查密码与网络设置")?;
-+                save_config(&cfg).map_err(|_| "无法保存配置或设置访问权限")?;
-+                restart_service().map_err(|_| "配置已保存，服务重启失败，请检查端口和服务日志")?;
-+                Ok("配置已保存，服务已重启")
++                mini_install::install(update, &password, false, true)
++                    .map_err(|_| "安装或更新失败，请检查目录权限、配置、端口占用和服务日志")?;
++                Ok(if installed {
++                    "配置已保存，服务已重启"
++                } else {
++                    "服务已安装并启动"
++                })
 +            }
 +        }
 +    }
@@ -395,6 +391,7 @@ index 0000000..f053175
 +struct Snapshot {
 +    installed: bool,
 +    text: String,
++    color: COLORREF,
 +    form: Option<Form>,
 +}
 +
@@ -405,6 +402,11 @@ index 0000000..f053175
 +        mini_ipc::query_status().ok()
 +    } else {
 +        None
++    };
++    let color = match &live {
++        Some(status) if status.active_peer_ip.is_some() => RGB(25, 92, 180),
++        Some(_) => RGB(20, 122, 64),
++        None => STATUS_GRAY,
 +    };
 +    let text = match state {
 +        Some(ServiceState::Running) if live.is_none() => "运行中 - 等待连接状态".into(),
@@ -438,6 +440,7 @@ index 0000000..f053175
 +    Ok(Snapshot {
 +        installed: state.is_some(),
 +        text,
++        color,
 +        form,
 +    })
 +}
@@ -468,6 +471,12 @@ index 0000000..f053175
 +// can re-enter the window procedure while a form is being populated.
 +unsafe extern "system" fn procedure(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
 +    match msg {
++        WM_CTLCOLORSTATIC if lp as HWND == GetDlgItem(hwnd, STATUS) => {
++            let color = GetWindowLongPtrW(lp as HWND, GWLP_USERDATA) as COLORREF;
++            SetTextColor(wp as HDC, color);
++            SetBkColor(wp as HDC, GetSysColor(COLOR_BTNFACE));
++            return GetSysColorBrush(COLOR_BTNFACE) as LRESULT;
++        }
 +        WM_COMMAND => {
 +            let id = LOWORD(wp as DWORD) as i32;
 +            if HIWORD(wp as DWORD) == BN_CLICKED
@@ -499,6 +508,14 @@ index 0000000..f053175
 +        _ => return DefWindowProcW(hwnd, msg, wp, lp),
 +    }
 +    0
++}
++
++const STATUS_GRAY: COLORREF = 0x00606060;
++
++unsafe fn set_status(hwnd: HWND, text: &str, color: COLORREF) {
++    let label = GetDlgItem(hwnd, STATUS);
++    SetWindowLongPtrW(label, GWLP_USERDATA, color as isize);
++    set(hwnd, STATUS, &format!("● {text}"));
 +}
 +
 +unsafe fn set(hwnd: HWND, id: i32, value: &str) {
@@ -537,7 +554,7 @@ index 0000000..f053175
 +    let edit = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
 +    let label = SS_LEFT | SS_NOPREFIX;
 +    let controls = [
-+        (STATUS, "STATIC", "正在查询服务…", label, 18, 19, 335, 44),
++        (STATUS, "STATIC", "", label, 18, 19, 335, 44),
 +        (START, "BUTTON", "启动", button, 356, 14, 68, 30),
 +        (STOP, "BUTTON", "停止", button, 431, 14, 68, 30),
 +        (RESTART, "BUTTON", "重启", button, 506, 14, 68, 30),
@@ -820,7 +837,7 @@ index 0000000..f053175
 +            .map_err(|_| "后台任务已退出，请重新打开窗口")?;
 +        self.busy = true;
 +        self.enable();
-+        set(hwnd, STATUS, "正在处理，请稍候…");
++        set_status(hwnd, "正在处理，请稍候…", STATUS_GRAY);
 +        Ok(())
 +    }
 +
@@ -840,9 +857,9 @@ index 0000000..f053175
 +                }
 +            }
 +            Event::Update(_) if self.busy => {}
-+            Event::Update(Err(_)) => set(hwnd, STATUS, "无法查询服务状态"),
++            Event::Update(Err(_)) => set_status(hwnd, "无法查询服务状态", STATUS_GRAY),
 +            Event::Update(Ok(snapshot)) => {
-+                set(hwnd, STATUS, &snapshot.text);
++                set_status(hwnd, &snapshot.text, snapshot.color);
 +                if self.installed != snapshot.installed {
 +                    self.installed = snapshot.installed;
 +                    self.initialize();
@@ -917,6 +934,7 @@ index 0000000..f053175
 +        SWP_NOMOVE | SWP_NOZORDER,
 +    );
 +    layout(hwnd, true)?;
++    set_status(hwnd, "正在查询服务…", STATUS_GRAY);
 +    let mut addresses = Vec::new();
 +    if !read_only {
 +        addresses = mini_install::active_ipv4_addresses().unwrap_or_default();
@@ -985,7 +1003,7 @@ index 3d6213b..0fefc3e 100644
 --- a/src/mini_host.rs
 +++ b/src/mini_host.rs
 @@ -119,19 +119,7 @@ fn parse_deployment(args: &[String]) -> Result<HostCliCommand, String> {
- 
+
  #[cfg(windows)]
  pub fn run_default_entry() -> ExitCode {
 -    use windows::{
@@ -1003,7 +1021,7 @@ index 3d6213b..0fefc3e 100644
 -    ExitCode::SUCCESS
 +    crate::mini_gui::run()
  }
- 
+
  #[cfg(windows)]
 @@ -614,6 +602,8 @@ pub fn run_headless_server() -> io::Result<()> {
      }
@@ -1013,15 +1031,15 @@ index 3d6213b..0fefc3e 100644
 +    crate::mini_install::publish_network(&cfg);
      let tracker = mini_ipc::global_tracker();
      tracker.set_network_info(&cfg);
- 
+
 diff --git a/src/mini_install/windows_install.rs b/src/mini_install/windows_install.rs
 index 62eb4c1..bc9f845 100644
 --- a/src/mini_install/windows_install.rs
 +++ b/src/mini_install/windows_install.rs
-@@ -120,6 +120,31 @@ pub fn read_config() -> io::Result<MiniConfig> {
+@@ -120,6 +120,65 @@ pub fn read_config() -> io::Result<MiniConfig> {
      mini_config::read(&mini_config::config_path())
  }
- 
+
 +// Only the three public GetStatus fields survive a service stop. SCM removes
 +// this value with the service. Never serialize MiniConfig into this key.
 +const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\RustDeskMiniSvc";
@@ -1044,7 +1062,41 @@ index 62eb4c1..bc9f845 100644
 +        .open_subkey(SERVICE_KEY)
 +        .ok()?;
 +    let json: String = key.get_value("MiniNetwork").ok()?;
-+    serde_json::from_str(&json).ok()
++    parse_public_network(&json)
++}
++
++fn parse_public_network(json: &str) -> Option<(std::net::IpAddr, u16, Vec<String>)> {
++    if json.len() > 8192 {
++        return None;
++    }
++    let (addr, port, rules): (std::net::IpAddr, u16, Vec<String>) =
++        serde_json::from_str(json).ok()?;
++    if port == 0 || rules.len() > 256 {
++        return None;
++    }
++    for rule in &rules {
++        if rule.chars().any(char::is_control) {
++            return None;
++        }
++        mini_config::parse_rule(rule)?;
++    }
++    Some((addr, port, rules))
++}
++
++#[test]
++fn public_network_validates_snapshot() {
++    let encode = |port: u16, rules: Vec<&str>| {
++        serde_json::to_string(&("::1", port, rules)).unwrap()
++    };
++    let valid = encode(21118, vec!["10.0.0.0/8", "::1"]);
++    assert!(parse_public_network(&format!("{valid:8192}")).is_some());
++    assert!(parse_public_network(&format!("{valid:8193}")).is_none());
++    assert!(parse_public_network(&encode(1, vec!["::1"; 256])).is_some());
++    assert!(parse_public_network(&encode(1, vec!["::1"; 257])).is_none());
++    assert!(parse_public_network(&encode(0, vec![])).is_none());
++    for rule in ["invalid", "10.0.0.1/33", "::1/129", "\n::1", "127.0.0.1\t"] {
++        assert!(parse_public_network(&encode(1, vec![rule])).is_none());
++    }
 +}
 +
  pub fn save_config(cfg: &MiniConfig) -> io::Result<()> {
@@ -1059,7 +1111,7 @@ index 62eb4c1..bc9f845 100644
 +    publish_network(cfg);
 +    Ok(())
  }
- 
+
  fn scm_error(error: windows_service::Error) -> io::Error {
 @@ -380,6 +407,7 @@ pub fn install(
      copy_host(&exe)?;
@@ -1080,15 +1132,15 @@ index 6231ba2..40e2ff7 100644
 -//! - Exposes ONLY ONE actionable command: `Disconnect Active Session`
 +//! - Opens the standalone status window locally. IPC only controls disconnection.
  //! - Strictly FORBIDS quitting/stopping the service or modifying password/port/whitelist.
- 
+
  use crate::mini_ipc::{HostState, HostStatus};
  use std::io;
- 
+
  pub const IDM_STATUS_LABEL: u32 = 1001;
 +pub const IDM_SETUP: u32 = 1003;
  pub const IDM_DISCONNECT: u32 = 1002;
  pub const MAX_WIN32_TOOLTIP_CHARS: usize = 127;
- 
+
 @@ -41,25 +42,19 @@ pub fn icon_kind_for_status(status: Option<&HostStatus>) -> TrayIconKind {
  pub fn format_tray_tooltip(status: Option<&HostStatus>) -> String {
      let raw = match status {
@@ -1105,7 +1157,7 @@ index 6231ba2..40e2ff7 100644
      };
      raw.chars().take(MAX_WIN32_TOOLTIP_CHARS).collect()
  }
- 
+
 -/// Builds the strictly scoped context menu items:
 -/// 1. Disabled read-only status header
 -/// 2. Separator
@@ -1137,7 +1189,7 @@ index 6231ba2..40e2ff7 100644
 +        },
      ]
  }
- 
+
 @@ -135,7 +136,7 @@ mod windows_impl {
          PostQuitMessage, RegisterClassExW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
          ICONINFO, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
@@ -1145,12 +1197,12 @@ index 6231ba2..40e2ff7 100644
 -        WM_ENDSESSION, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
 +        WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
      };
- 
+
      const TRAY_MUTEX_NAME: &str = r"Local\RustDeskMiniHostTray";
 @@ -270,6 +271,33 @@ mod windows_impl {
          DestroyMenu(menu);
      }
- 
+
 +    unsafe fn open_setup(hwnd: HWND) {
 +        use std::os::windows::ffi::OsStrExt;
 +        use std::ptr::null;
@@ -1204,7 +1256,7 @@ index 6231ba2..40e2ff7 100644
                          let _ = mini_ipc::disconnect_active_session();
 @@ -472,7 +504,7 @@ mod tests {
      use super::*;
- 
+
      #[test]
 -    fn tray_menu_is_strictly_read_only_plus_single_disconnect_action() {
 +    fn tray_only_opens_setup_and_disconnects() {
@@ -1221,7 +1273,7 @@ index 6231ba2..40e2ff7 100644
 +        assert!(actionable[1].enabled);
          assert_eq!(actionable[0].id, IDM_DISCONNECT);
          assert!(!actionable[0].enabled);
- 
+
 @@ -503,15 +537,20 @@ mod tests {
              .iter()
              .filter(|i| !i.is_separator && i.id != IDM_STATUS_LABEL)
@@ -1232,7 +1284,7 @@ index 6231ba2..40e2ff7 100644
 +        assert!(actionable[1].enabled);
          assert_eq!(actionable[0].id, IDM_DISCONNECT);
          assert!(actionable[0].enabled);
- 
+
 -        // Verify NO quit / stop / settings / password items exist in any state.
 +        // Verify NO quit / stop / password items exist in any state.
          for menu in [idle_menu, conn_menu, build_tray_menu(None)] {
@@ -1252,6 +1304,6 @@ index 6231ba2..40e2ff7 100644
          assert_eq!(icon_kind_for_status(None), TrayIconKind::Unavailable);
 -        assert!(format_tray_tooltip(Some(&idle)).contains("Idle"));
 +        assert!(format_tray_tooltip(Some(&idle)).contains("空闲"));
- 
+
          let conn = HostStatus {
              state: HostState::Connected,
