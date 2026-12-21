@@ -26,8 +26,6 @@ runs:
         $clang = Split-Path (Get-Command clang.exe).Source
         if (!(Test-Path "$clang/libclang.dll")) { throw '缺少 libclang.dll' }
         "LIBCLANG_PATH=$clang" >> $env:GITHUB_ENV
-        'VCPKG_ROOT=C:\mini-vcpkg' >> $env:GITHUB_ENV
-        "VCPKG_DEFAULT_HOST_TRIPLET=$env:VCPKG_TRIPLET" >> $env:GITHUB_ENV
     - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
       with:
         toolchain: ${{ env.RUST_VERSION }}
@@ -40,3 +38,11 @@ runs:
     - uses: ilammy/msvc-dev-cmd@v1
       with:
         arch: x64
+    - shell: pwsh
+      run: |
+        # msvc-dev-cmd (VS 18) 会把 VCPKG_ROOT 覆写为 VS 内置目录，必须在其后重新指向预热缓存目录
+        $vcpkgRoot = 'C:\mini-vcpkg'
+        $avcodecHeader = Join-Path $vcpkgRoot "installed\$env:VCPKG_TRIPLET\include\libavcodec\avcodec.h"
+        if (!(Test-Path $avcodecHeader)) { throw "缺少缓存头文件: $avcodecHeader" }
+        "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+        "VCPKG_DEFAULT_HOST_TRIPLET=$env:VCPKG_TRIPLET" >> $env:GITHUB_ENV

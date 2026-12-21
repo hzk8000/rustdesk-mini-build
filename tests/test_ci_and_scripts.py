@@ -85,6 +85,9 @@ class BuildTests(unittest.TestCase):
         for field in ("key", "path"):
             self.assertEqual(save[field], restore[field])
         self.assertIn("hashFiles('upstream.env', 'vcpkg-manifest.json')", save["key"])
+        msvc_idx = next(i for i, s in enumerate(self.setup) if "msvc-dev-cmd" in s.get("uses", ""))
+        vcpkg_idx = next(i for i, s in enumerate(self.setup) if "VCPKG_ROOT=" in s.get("run", ""))
+        self.assertGreater(vcpkg_idx, msvc_idx)
 
 
 class DeploymentTests(unittest.TestCase):
