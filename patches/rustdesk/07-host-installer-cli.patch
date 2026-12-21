@@ -1,0 +1,1165 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index af783f3..695e0f9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -146,6 +146,9 @@ windows = { version = "0.61", features = [
+     "Wdk_Storage_FileSystem",
+     "Win32",
+     "Win32_Foundation",
++    "Win32_NetworkManagement_IpHelper",
++    "Win32_NetworkManagement_Ndis",
++    "Win32_Networking_WinSock",
+     "Win32_Security",
+     "Win32_Security_Authorization",
+     "Win32_Storage_FileSystem",
+diff --git a/build.rs b/build.rs
+index 30e486a..db60c9c 100644
+--- a/build.rs
++++ b/build.rs
+@@ -90,7 +90,37 @@ fn install_android_deps() {
+     println!("cargo:rustc-link-lib=OpenSLES");
+ }
+ 
++fn host_manifest() {
++    println!("cargo:rerun-if-changed=res/mini-host.manifest");
++    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
++    let manifest = root.join("res/mini-host.manifest");
++    let link = |arg: &str| println!("cargo:rustc-link-arg-bin=rustdesk-mini-host={}", arg);
++    if std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
++        link("/MANIFEST:EMBED");
++        link("/MANIFESTUAC:NO");
++        link(&format!("/MANIFESTINPUT:{}", manifest.display()));
++    } else {
++        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
++        let rc = out.join("mini-host.rc");
++        let obj = out.join("mini-host.o");
++        std::fs::write(&rc, r#"1 24 "mini-host.manifest""#).unwrap();
++        let tool = std::env::var("WINDRES").unwrap_or_else(|_| "windres".into());
++        assert!(std::process::Command::new(tool)
++            .current_dir(root.join("res"))
++            .arg(rc)
++            .args(["-O", "coff", "-o"])
++            .arg(&obj)
++            .status()
++            .unwrap()
++            .success());
++        link(obj.to_str().unwrap());
++    }
++}
++
+ fn main() {
++    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
++        host_manifest();
++    }
+     hbb_common::gen_version();
+     install_android_deps();
+     #[cfg(all(windows, feature = "inline"))]
+diff --git a/res/mini-host.manifest b/res/mini-host.manifest
+new file mode 100644
+index 0000000..93684d0
+--- /dev/null
++++ b/res/mini-host.manifest
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
++    <security><requestedPrivileges>
++      <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
++    </requestedPrivileges></security>
++  </trustInfo>
++  <dependency><dependentAssembly>
++    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
++                      processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
++  </dependentAssembly></dependency>
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
++      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
++    </windowsSettings>
++  </application>
++</assembly>
+diff --git a/src/bin/rustdesk_mini_host.rs b/src/bin/rustdesk_mini_host.rs
+index a95c7dc..a6067b1 100644
+--- a/src/bin/rustdesk_mini_host.rs
++++ b/src/bin/rustdesk_mini_host.rs
+@@ -1,3 +1,36 @@
++#![cfg_attr(windows, windows_subsystem = "windows")]
++
++#[cfg(windows)]
++fn attach_parent_console() {
++    use winapi::um::{
++        fileapi::GetFileType,
++        processenv::{GetStdHandle, SetStdHandle},
++        winbase::{
++            FILE_TYPE_DISK, FILE_TYPE_PIPE, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
++        },
++        wincon::{AttachConsole, ATTACH_PARENT_PROCESS},
++    };
++    unsafe {
++        let streams = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
++            let handle = GetStdHandle(id);
++            (id, handle, GetFileType(handle))
++        });
++        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
++            for (id, handle, kind) in streams {
++                if matches!(kind, FILE_TYPE_DISK | FILE_TYPE_PIPE) {
++                    SetStdHandle(id, handle);
++                }
++            }
++        }
++    }
++}
++
+ fn main() -> std::process::ExitCode {
++    #[cfg(windows)]
++    match std::env::args().nth(1).as_deref() {
++        None => return librustdesk::mini_host::run_default_entry(),
++        Some("--service" | "--server" | "--tray") => {}
++        _ => attach_parent_console(),
++    }
+     librustdesk::mini_host::main_entry()
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index f21cb1f..9779e53 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -16,6 +16,7 @@ pub mod mini_config;
+ pub mod mini_ipc;
+ pub mod mini_tray;
+ pub mod mini_host;
++pub mod mini_install;
+ mod lan;
+ #[cfg(not(any(target_os = "ios")))]
+ mod rendezvous_mediator;
+diff --git a/src/mini_config.rs b/src/mini_config.rs
+index 64c356a..9497753 100644
+--- a/src/mini_config.rs
++++ b/src/mini_config.rs
+@@ -80,7 +80,7 @@ fn normalize(ip: IpAddr) -> IpAddr {
+     }
+ }
+ 
+-fn parse_rule(rule: &str) -> Option<(IpAddr, u8)> {
++pub(crate) fn parse_rule(rule: &str) -> Option<(IpAddr, u8)> {
+     let (addr, prefix) = match rule.trim().split_once('/') {
+         Some((addr, bits)) => (addr, Some(bits.parse::<u8>().ok()?)),
+         None => (rule.trim(), None),
+@@ -197,7 +197,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
+ }
+ 
+ impl MiniConfig {
+-    fn validate(&self) -> io::Result<()> {
++    pub(crate) fn validate(&self) -> io::Result<()> {
+         let net = &self.network;
+         if net.port == 0 || net.max_connections == 0 || net.max_connections > usize::MAX >> 3 {
+             return Err(invalid("Invalid port or connection limit"));
+@@ -226,7 +226,7 @@ pub fn config_path() -> PathBuf {
+     root.join("rustdesk-mini").join("config.toml")
+ }
+ 
+-fn read(path: &Path) -> io::Result<MiniConfig> {
++pub(crate) fn read(path: &Path) -> io::Result<MiniConfig> {
+     toml::from_str(&fs::read_to_string(path)?).map_err(|_| invalid("Invalid mini configuration"))
+ }
+ 
+@@ -243,8 +243,12 @@ pub fn set_password_in_config(password: &str) -> io::Result<()> {
+         result => result?,
+     };
+     cfg.auth.permanent_password_hash = hash_password(password)?;
++    write(&path, &cfg)
++}
++
++pub(crate) fn write(path: &Path, cfg: &MiniConfig) -> io::Result<()> {
+     cfg.validate()?;
+-    let data = toml::to_string_pretty(&cfg).map_err(|_| invalid("Cannot encode configuration"))?;
++    let data = toml::to_string_pretty(cfg).map_err(|_| invalid("Cannot encode configuration"))?;
+     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+     let mut options = fs::OpenOptions::new();
+     options.create_new(true).write(true);
+@@ -267,7 +271,7 @@ pub fn set_password_in_config(password: &str) -> io::Result<()> {
+ }
+ 
+ #[cfg(windows)]
+-fn verify_windows_acl(path: &Path) -> io::Result<()> {
++pub(crate) fn verify_windows_acl(path: &Path) -> io::Result<()> {
+     use std::ffi::c_void;
+     use std::os::windows::ffi::OsStrExt;
+     use windows::core::PCWSTR;
+diff --git a/src/mini_host.rs b/src/mini_host.rs
+index 588251e..3d6213b 100644
+--- a/src/mini_host.rs
++++ b/src/mini_host.rs
+@@ -38,17 +38,169 @@ pub fn set_headless_host(enabled: bool) {
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum HostCliCommand {
++    Install(InstallOptions),
++    Uninstall {
++        purge_config: bool,
++        remove_install_dir: bool,
++    },
+     Service,
+     Server,
+     Tray,
+-    SetPassword { from_stdin: bool },
+-    ShowStatus { json: bool },
++    SetPassword {
++        from_stdin: bool,
++    },
++    ShowStatus {
++        json: bool,
++    },
+     CheckConfig,
+     CheckHwCodecConfig,
+     Help,
+     Version,
+ }
+ 
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct InstallOptions {
++    pub network: crate::mini_install::NetworkUpdate,
++    pub from_stdin: bool,
++    pub prompt_if_needed: bool,
++    pub start: bool,
++    pub force_config: bool,
++}
++
++fn parse_deployment(args: &[String]) -> Result<HostCliCommand, String> {
++    let installing = args[0] == "--install";
++    let mut options = InstallOptions::default();
++    let mut purge_config = false;
++    let mut remove_install_dir = false;
++    let mut seen = std::collections::HashSet::new();
++    let mut flags = args[1..].iter().map(String::as_str);
++    while let Some(flag) = flags.next() {
++        if !seen.insert(flag) {
++            return Err("Duplicate deployment option".into());
++        }
++        let mut value = || flags.next().ok_or("Missing deployment option value");
++        match flag {
++            "--listen" if installing => {
++                options.network.listen_addr =
++                    Some(value()?.parse().map_err(|_| "Invalid listen IP")?);
++            }
++            "--port" if installing => {
++                let port = value()?
++                    .parse::<std::num::NonZeroU16>()
++                    .map_err(|_| "Invalid port")?;
++                options.network.port = Some(port.get());
++            }
++            "--allowed-ips" if installing => {
++                options.network.allowed_ips = Some(
++                    crate::mini_install::parse_allowed_ips(value()?).map_err(|e| e.to_string())?,
++                );
++            }
++            "--start" if installing => options.start = true,
++            "--force-config" if installing => options.force_config = true,
++            "--password-stdin" if installing => options.from_stdin = true,
++            "--prompt-if-needed" if installing => options.prompt_if_needed = true,
++            "--purge-config" if !installing => purge_config = true,
++            "--remove-install-dir" if !installing => remove_install_dir = true,
++            _ => return Err("Unsupported deployment option".into()),
++        }
++    }
++    if options.from_stdin && options.prompt_if_needed {
++        return Err("Conflicting password options".into());
++    }
++    if installing {
++        Ok(HostCliCommand::Install(options))
++    } else {
++        Ok(HostCliCommand::Uninstall {
++            purge_config,
++            remove_install_dir,
++        })
++    }
++}
++
++#[cfg(windows)]
++pub fn run_default_entry() -> ExitCode {
++    use windows::{
++        core::w,
++        Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK},
++    };
++    unsafe {
++        MessageBoxW(
++            None,
++            w!("请在终端中运行 rustdesk-mini-host.exe --help 查看安装和管理命令。"),
++            w!("RustDesk Mini Host"),
++            MB_OK,
++        );
++    }
++    ExitCode::SUCCESS
++}
++
++#[cfg(windows)]
++fn run_install(options: InstallOptions) -> io::Result<()> {
++    use crate::mini_install;
++    if !is_current_process_admin() {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            "Administrator privileges required",
++        ));
++    }
++    let mut password = String::new();
++    if options.from_stdin {
++        io::stdin().read_line(&mut password)?;
++        password.truncate(password.trim_end_matches(['\r', '\n']).len());
++        if password.trim().is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "Empty password on stdin",
++            ));
++        }
++    } else if options.prompt_if_needed {
++        let needs_password = options.force_config
++            || match mini_install::read_config() {
++                Ok(cfg) => cfg.auth.permanent_password_hash.is_empty(),
++                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
++                Err(e) => return Err(e),
++            };
++        if needs_password {
++            password = prompt_password()?;
++        }
++    }
++    let cfg = mini_install::install(
++        options.network,
++        &password,
++        options.force_config,
++        options.start,
++    )?;
++    println!(
++        "{}",
++        mini_install::generate_firewall_commands(
++            cfg.network.listen_addr,
++            cfg.network.port,
++            &cfg.network.allowed_ips
++        )?
++    );
++    Ok(())
++}
++
++fn run_deployment(cmd: HostCliCommand) -> io::Result<()> {
++    #[cfg(windows)]
++    match cmd {
++        HostCliCommand::Install(options) => run_install(options),
++        HostCliCommand::Uninstall {
++            purge_config,
++            remove_install_dir,
++        } => crate::mini_install::uninstall(purge_config, remove_install_dir),
++        _ => unreachable!(),
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = cmd;
++        Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "Windows required",
++        ))
++    }
++}
++
+ pub fn parse_cli_args<I, S>(args: I) -> Result<HostCliCommand, String>
+ where
+     I: IntoIterator<Item = S>,
+@@ -59,15 +211,22 @@ where
+         return Err("Missing command flag. Use --help to see supported options.".to_owned());
+     }
+     match raw[0].as_str() {
++        "--install" | "--uninstall" => parse_deployment(&raw),
+         "--service" => {
+             if raw.len() > 1 {
+-                return Err(format!("Unexpected extra argument for --service: {}", raw[1]));
++                return Err(format!(
++                    "Unexpected extra argument for --service: {}",
++                    raw[1]
++                ));
+             }
+             Ok(HostCliCommand::Service)
+         }
+         "--server" => {
+             if raw.len() > 1 {
+-                return Err(format!("Unexpected extra argument for --server: {}", raw[1]));
++                return Err(format!(
++                    "Unexpected extra argument for --server: {}",
++                    raw[1]
++                ));
+             }
+             Ok(HostCliCommand::Server)
+         }
+@@ -127,6 +286,9 @@ pub fn usage_text() -> &'static str {
+     "rustdesk-mini-host (Headless Direct-TCP Host)\n\
+ \n\
+ USAGE:\n\
++  rustdesk-mini-host --install [--listen IP] [--port PORT] [--allowed-ips CSV]\n\
++      [--password-stdin | --prompt-if-needed] [--start] [--force-config]\n\
++  rustdesk-mini-host --uninstall [--purge-config] [--remove-install-dir]\n\
+   rustdesk-mini-host --service\n\
+       Run as Windows SCM service (RustDeskMiniSvc) or foreground headless host.\n\
+   rustdesk-mini-host --tray\n\
+@@ -367,18 +529,45 @@ fn read_interactive_password_no_echo() -> io::Result<String> {
+         && unsafe { SetConsoleMode(handle, old_mode & !ENABLE_ECHO_INPUT) != 0 };
+ 
+     let mut line = String::new();
++    if !echo_disabled {
++        return Err(io::Error::new(
++            io::ErrorKind::Other,
++            "Cannot disable console echo, use --password-stdin",
++        ));
++    }
+     let res = io::stdin().read_line(&mut line);
+ 
+-    if echo_disabled {
+-        unsafe {
+-            SetConsoleMode(handle, old_mode);
+-        }
+-        eprintln!();
++    unsafe {
++        SetConsoleMode(handle, old_mode);
+     }
++    eprintln!();
+     res?;
+     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+ }
+ 
++#[cfg(windows)]
++fn prompt_password() -> io::Result<String> {
++    eprint!("Enter permanent password: ");
++    let _ = io::stderr().flush();
++    let first = read_interactive_password_no_echo()?;
++    eprint!("Confirm permanent password: ");
++    let _ = io::stderr().flush();
++    let second = read_interactive_password_no_echo()?;
++    if first != second {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Passwords do not match",
++        ));
++    }
++    if first.trim().is_empty() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Password must not be empty",
++        ));
++    }
++    Ok(first)
++}
++
+ fn run_set_password_cli(from_stdin: bool) -> io::Result<()> {
+     if !is_current_process_admin() {
+         return Err(io::Error::new(
+@@ -392,24 +581,7 @@ fn run_set_password_cli(from_stdin: bool) -> io::Result<()> {
+     }
+     #[cfg(windows)]
+     {
+-        eprint!("Enter permanent password: ");
+-        let _ = io::stderr().flush();
+-        let first = read_interactive_password_no_echo()?;
+-        eprint!("Confirm permanent password: ");
+-        let _ = io::stderr().flush();
+-        let second = read_interactive_password_no_echo()?;
+-        if first != second {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidInput,
+-                "Passwords do not match",
+-            ));
+-        }
+-        if first.trim().is_empty() {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidInput,
+-                "Password must not be empty",
+-            ));
+-        }
++        let first = prompt_password()?;
+         ensure_config_parent_dir()?;
+         mini_config::set_password_in_config(&first)
+     }
+@@ -480,6 +652,15 @@ pub fn main_entry() -> ExitCode {
+     };
+ 
+     match cmd {
++        HostCliCommand::Install(_) | HostCliCommand::Uninstall { .. } => {
++            match run_deployment(cmd) {
++                Ok(()) => ExitCode::SUCCESS,
++                Err(err) => {
++                    eprintln!("[FAIL] {err}");
++                    ExitCode::FAILURE
++                }
++            }
++        }
+         HostCliCommand::Help => {
+             print!("{}", usage_text());
+             ExitCode::SUCCESS
+@@ -610,6 +791,54 @@ mod tests {
+         assert!(parse_cli_args(["--set-password", "--bogus"]).is_err());
+     }
+ 
++    #[test]
++    fn deployment_flags_are_strict_and_redact_errors() {
++        let cmd = parse_cli_args([
++            "--install",
++            "--listen",
++            "10.0.0.2",
++            "--port",
++            "42",
++            "--allowed-ips",
++            "10.0.0.1,10.1.0.0/16",
++            "--password-stdin",
++            "--start",
++            "--force-config",
++        ])
++        .unwrap();
++        let HostCliCommand::Install(opts) = cmd else {
++            panic!()
++        };
++        assert!(opts.start && opts.force_config && opts.from_stdin);
++        assert_eq!(opts.network.listen_addr, Some("10.0.0.2".parse().unwrap()));
++        assert_eq!(opts.network.port, Some(42));
++        assert_eq!(opts.network.allowed_ips.unwrap().len(), 2);
++        assert_eq!(
++            parse_cli_args(["--uninstall", "--purge-config", "--remove-install-dir"]),
++            Ok(HostCliCommand::Uninstall {
++                purge_config: true,
++                remove_install_dir: true
++            })
++        );
++        for args in [
++            "--install --purge-config",
++            "--install --listen",
++            "--install --listen hidden",
++            "--install --port 0",
++            "--install --port 65536",
++            "--install --allowed-ips 1.2.3.4/33",
++            "--install --start --start",
++            "--install --password-stdin hidden",
++            "--install --password-stdin --prompt-if-needed",
++            "--uninstall --start",
++            "--uninstall --password-stdin",
++            "--uninstall --purge-config hidden",
++        ] {
++            let err = parse_cli_args(args.split_whitespace()).unwrap_err();
++            assert!(!err.contains("hidden"));
++        }
++    }
++
+     #[test]
+     fn show_status_and_check_config_never_leak_password_or_hash() {
+         let secret_pass = "SuperSecret-P@ssw0rd-9911";
+diff --git a/src/mini_install.rs b/src/mini_install.rs
+new file mode 100644
+index 0000000..96dcfd3
+--- /dev/null
++++ b/src/mini_install.rs
+@@ -0,0 +1,140 @@
++//! Installation and configuration shared by the host CLI and Win32 UI.
++use crate::mini_config::{self, MiniConfig};
++use std::{io, net::IpAddr};
++
++#[cfg(windows)]
++mod windows_install;
++#[cfg(windows)]
++pub use windows_install::*;
++
++#[derive(Clone, Default, Debug, PartialEq, Eq)]
++pub struct NetworkUpdate {
++    pub listen_addr: Option<IpAddr>,
++    pub port: Option<u16>,
++    pub allowed_ips: Option<Vec<String>>,
++}
++
++pub fn parse_allowed_ips(csv: &str) -> io::Result<Vec<String>> {
++    if csv.trim().is_empty() {
++        return Ok(Vec::new());
++    }
++    csv.split(',')
++        .map(|value| {
++            let rule = value.trim();
++            mini_config::parse_rule(rule)
++                .map(|_| rule.to_string())
++                .ok_or_else(|| {
++                    io::Error::new(io::ErrorKind::InvalidInput, "Invalid source IP or CIDR")
++                })
++        })
++        .collect()
++}
++
++pub fn update_config(
++    mut cfg: MiniConfig,
++    update: NetworkUpdate,
++    password: &str,
++) -> io::Result<MiniConfig> {
++    if let Some(addr) = update.listen_addr {
++        cfg.network.listen_addr = addr;
++    }
++    if let Some(port) = update.port {
++        cfg.network.port = port;
++    }
++    if let Some(ips) = update.allowed_ips {
++        cfg.network.allowed_ips = ips;
++    }
++    if !password.is_empty() {
++        cfg.auth.permanent_password_hash = mini_config::hash_password(password)?;
++    }
++    if cfg.auth.permanent_password_hash.is_empty() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Initial installation requires --password-stdin",
++        ));
++    }
++    cfg.validate()?;
++    Ok(cfg)
++}
++
++pub fn generate_firewall_commands(
++    listen: IpAddr,
++    port: u16,
++    allowed_ips: &[String],
++) -> io::Result<String> {
++    if port == 0
++        || allowed_ips
++            .iter()
++            .any(|ip| mini_config::parse_rule(ip).is_none())
++    {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Invalid port or source IP/CIDR",
++        ));
++    }
++    let local = if listen.is_unspecified() {
++        "Any".to_owned()
++    } else {
++        listen.to_string()
++    };
++    let remote = if allowed_ips.is_empty() {
++        "Any".to_owned()
++    } else {
++        allowed_ips
++            .iter()
++            .map(|ip| format!("'{}'", ip.trim()))
++            .collect::<Vec<_>>()
++            .join(",")
++    };
++    let program = r#""$env:ProgramFiles\rustdesk-mini\rustdesk-mini-host.exe""#;
++    Ok(format!(
++        "New-NetFirewallRule -DisplayName 'RustDesk Mini Block Out' -Direction Outbound -Action Block -Program {program} -Profile Any\r\n\
++         New-NetFirewallRule -DisplayName 'RustDesk Mini TCP' -Direction Inbound -Action Allow -Program {program} -Protocol TCP -LocalPort {port} -LocalAddress '{local}' -RemoteAddress {remote} -Profile Private,Domain"
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn preserve_credentials_and_advanced_fields() {
++        assert!(update_config(MiniConfig::default(), NetworkUpdate::default(), "").is_err());
++        let mut cfg =
++            update_config(MiniConfig::default(), NetworkUpdate::default(), "private").unwrap();
++        cfg.tray.enabled = false;
++        cfg.network.max_connections = 5;
++        let hash = cfg.auth.permanent_password_hash.clone();
++        let update = NetworkUpdate {
++            port: Some(4401),
++            ..Default::default()
++        };
++        let cfg = update_config(cfg, update, "").unwrap();
++        assert_eq!(cfg.auth.permanent_password_hash, hash);
++        assert_eq!((cfg.network.port, cfg.network.max_connections), (4401, 5));
++        assert!(!cfg.tray.enabled);
++        let path = std::env::temp_dir().join(format!("mini-update-{}.toml", std::process::id()));
++        mini_config::write(&path, &cfg).unwrap();
++        let saved = mini_config::read(&path).unwrap();
++        std::fs::remove_file(path).unwrap();
++        assert_eq!(saved.auth.permanent_password_hash, hash);
++        assert_eq!(saved.network.port, 4401);
++    }
++
++    #[test]
++    fn firewall_uses_validated_form_fields() {
++        let ips = parse_allowed_ips("10.0.0.1, 10.1.0.0/16").unwrap();
++        let addr = "10.0.0.2".parse().unwrap();
++        let cmd = generate_firewall_commands(addr, 4401, &ips).unwrap();
++        assert!(cmd.contains(
++            "-LocalPort 4401 -LocalAddress '10.0.0.2' -RemoteAddress '10.0.0.1','10.1.0.0/16'"
++        ));
++        assert!(cmd.contains("-Direction Outbound -Action Block"));
++        assert!(generate_firewall_commands(addr, 1, &["bad; command".into()]).is_err());
++        assert!(
++            generate_firewall_commands("0.0.0.0".parse().unwrap(), 1, &[])
++                .unwrap()
++                .contains("-LocalAddress 'Any' -RemoteAddress Any")
++        );
++    }
++}
+diff --git a/src/mini_install/windows_install.rs b/src/mini_install/windows_install.rs
+new file mode 100644
+index 0000000..62eb4c1
+--- /dev/null
++++ b/src/mini_install/windows_install.rs
+@@ -0,0 +1,467 @@
++use super::{mini_config, update_config, MiniConfig, NetworkUpdate};
++use crate::mini_host::{is_current_process_admin, MINI_HOST_SERVICE_NAME};
++use std::{
++    env, fs, io,
++    net::Ipv4Addr,
++    os::windows::{ffi::OsStrExt, fs::MetadataExt},
++    path::{Path, PathBuf},
++    thread,
++    time::{Duration, Instant},
++};
++use windows::{
++    core::{w, PCWSTR},
++    Win32::{
++        Foundation::{LocalFree, ERROR_SERVICE_DOES_NOT_EXIST, HLOCAL},
++        Security::{
++            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SetFileSecurityW,
++            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
++            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
++        },
++        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
++    },
++};
++use windows_service::{
++    service::{
++        Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
++        ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
++        ServiceState, ServiceType,
++    },
++    service_manager::{ServiceManager, ServiceManagerAccess},
++};
++
++fn require_admin() -> io::Result<()> {
++    if !is_current_process_admin() {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            "Administrator privileges required",
++        ));
++    }
++    Ok(())
++}
++
++pub fn installed_exe() -> PathBuf {
++    PathBuf::from(env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
++        .join("rustdesk-mini")
++        .join("rustdesk-mini-host.exe")
++}
++
++fn check_path(path: &Path) -> io::Result<()> {
++    match fs::symlink_metadata(path) {
++        Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => Err(
++            io::Error::new(io::ErrorKind::PermissionDenied, "Reparse point rejected"),
++        ),
++        Ok(_) => Ok(()),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
++        Err(e) => Err(e),
++    }
++}
++
++fn check_paths() -> io::Result<()> {
++    require_admin()?;
++    if env::var_os("RUSTDESK_MINI_CONFIG").is_some() {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Unset RUSTDESK_MINI_CONFIG before installation or removal",
++        ));
++    }
++    for file in [installed_exe(), mini_config::config_path()] {
++        check_path(file.parent().unwrap())?;
++        check_path(&file)?;
++    }
++    Ok(())
++}
++
++fn private_acl(path: &Path, directory: bool) -> io::Result<()> {
++    check_path(path)?;
++    let sddl = if directory {
++        w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
++    } else {
++        w!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")
++    };
++    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
++    let mut sd = PSECURITY_DESCRIPTOR::default();
++    unsafe {
++        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, &mut sd, None)?;
++        let result = SetFileSecurityW(
++            PCWSTR(name.as_ptr()),
++            OWNER_SECURITY_INFORMATION
++                | DACL_SECURITY_INFORMATION
++                | PROTECTED_DACL_SECURITY_INFORMATION,
++            sd,
++        )
++        .ok();
++        LocalFree(Some(HLOCAL(sd.0)));
++        result?;
++    }
++    Ok(())
++}
++
++#[test]
++fn private_acl_matches_runtime_verifier() -> io::Result<()> {
++    if !is_current_process_admin() {
++        return Ok(());
++    }
++    let dir = env::temp_dir().join(format!("mini-acl-{}", std::process::id()));
++    fs::create_dir(&dir)?;
++    let result = (|| {
++        private_acl(&dir, true)?;
++        mini_config::verify_windows_acl(&dir)?;
++        let file = dir.join("config.toml");
++        fs::write(&file, "")?;
++        private_acl(&file, false)?;
++        mini_config::verify_windows_acl(&file)
++    })();
++    fs::remove_dir_all(dir)?;
++    result
++}
++
++pub fn read_config() -> io::Result<MiniConfig> {
++    check_paths()?;
++    mini_config::read(&mini_config::config_path())
++}
++
++pub fn save_config(cfg: &MiniConfig) -> io::Result<()> {
++    check_paths()?;
++    let path = mini_config::config_path();
++    let dir = path.parent().unwrap();
++    fs::create_dir_all(dir)?;
++    private_acl(dir, true)?;
++    mini_config::write(&path, cfg)?;
++    private_acl(&path, false)?;
++    mini_config::check_config_and_acl().map(|_| ())
++}
++
++fn scm_error(error: windows_service::Error) -> io::Error {
++    match error {
++        windows_service::Error::Winapi(e) => e,
++        other => io::Error::new(io::ErrorKind::Other, other),
++    }
++}
++
++fn open_service(access: ServiceAccess) -> io::Result<Option<Service>> {
++    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
++        .map_err(scm_error)?;
++    match manager
++        .open_service(MINI_HOST_SERVICE_NAME, access)
++        .map_err(scm_error)
++    {
++        Ok(service) => Ok(Some(service)),
++        Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) => Ok(None),
++        Err(e) => Err(e),
++    }
++}
++
++/// None means the service is absent. Preserve pending states for the UI.
++pub fn service_status() -> io::Result<Option<ServiceState>> {
++    open_service(ServiceAccess::QUERY_STATUS)?
++        .map(|svc| {
++            svc.query_status()
++                .map(|status| status.current_state)
++                .map_err(scm_error)
++        })
++        .transpose()
++}
++
++fn register_service(exe: PathBuf) -> io::Result<()> {
++    let info = ServiceInfo {
++        name: MINI_HOST_SERVICE_NAME.into(),
++        display_name: "RustDesk Mini Host".into(),
++        service_type: ServiceType::OWN_PROCESS,
++        start_type: ServiceStartType::AutoStart,
++        error_control: ServiceErrorControl::Normal,
++        executable_path: exe,
++        launch_arguments: vec!["--service".into()],
++        dependencies: vec![],
++        account_name: Some("LocalSystem".into()),
++        account_password: None,
++    };
++    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
++    let svc = match open_service(access)? {
++        Some(svc) => {
++            svc.change_config(&info).map_err(scm_error)?;
++            svc
++        }
++        None => ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)
++            .and_then(|manager| manager.create_service(&info, access))
++            .map_err(scm_error)?,
++    };
++    svc.set_description("RustDesk Mini 单端口受控端")
++        .map_err(scm_error)?;
++    let actions = [5, 15, 60]
++        .into_iter()
++        .map(|seconds| ServiceAction {
++            action_type: ServiceActionType::Restart,
++            delay: Duration::from_secs(seconds),
++        })
++        .collect();
++    svc.update_failure_actions(ServiceFailureActions {
++        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
++        reboot_msg: None,
++        command: None,
++        actions: Some(actions),
++    })
++    .map_err(scm_error)
++}
++
++fn reached_state(state: ServiceState, stopping: bool) -> bool {
++    if stopping {
++        // RustDeskMiniSvc may report Running throughout worker cleanup.
++        return state == ServiceState::Stopped;
++    }
++    !matches!(
++        state,
++        ServiceState::StartPending
++            | ServiceState::StopPending
++            | ServiceState::ContinuePending
++            | ServiceState::PausePending
++    )
++}
++
++#[test]
++fn wait_for_worker_cleanup() {
++    assert!(!reached_state(ServiceState::Running, true));
++    assert!(!reached_state(ServiceState::StopPending, true));
++    assert!(reached_state(ServiceState::Stopped, true));
++    assert!(!reached_state(ServiceState::StartPending, false));
++    assert!(reached_state(ServiceState::Running, false));
++}
++
++fn wait_state(svc: &Service, stopping: bool) -> io::Result<ServiceState> {
++    let deadline = Instant::now() + Duration::from_secs(30);
++    loop {
++        let state = svc.query_status().map_err(scm_error)?.current_state;
++        if reached_state(state, stopping) {
++            return Ok(state);
++        }
++        if Instant::now() >= deadline {
++            return Err(io::Error::new(
++                io::ErrorKind::TimedOut,
++                "Service transition timed out",
++            ));
++        }
++        thread::sleep(Duration::from_millis(200));
++    }
++}
++
++pub fn start_service() -> io::Result<()> {
++    require_admin()?;
++    let svc = open_service(ServiceAccess::QUERY_STATUS | ServiceAccess::START)?
++        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Service not installed"))?;
++    if wait_state(&svc, false)? == ServiceState::Stopped {
++        svc.start::<&str>(&[]).map_err(scm_error)?;
++    }
++    if wait_state(&svc, false)? != ServiceState::Running {
++        return Err(io::Error::new(
++            io::ErrorKind::Other,
++            "Service failed to start",
++        ));
++    }
++    Ok(())
++}
++
++pub fn stop_service() -> io::Result<()> {
++    require_admin()?;
++    if let Some(svc) = open_service(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)? {
++        if wait_state(&svc, false)? != ServiceState::Stopped {
++            svc.stop().map_err(scm_error)?;
++            wait_state(&svc, true)?;
++        }
++    }
++    stop_trays(&installed_exe())
++}
++
++pub fn restart_service() -> io::Result<()> {
++    stop_service()?;
++    start_service()
++}
++
++fn stop_trays(exe: &Path) -> io::Result<()> {
++    use hbb_common::sysinfo::{Process, System};
++    use winapi::um::{
++        handleapi::CloseHandle,
++        processthreadsapi::{OpenProcess, TerminateProcess},
++        synchapi::WaitForSingleObject,
++        winnt::{PROCESS_TERMINATE, SYNCHRONIZE},
++    };
++    let mut system = System::new();
++    system.refresh_processes();
++    let is_tray = |process: &Process| {
++        process.cmd().len() == 2
++            && process.cmd()[1] == "--tray"
++            && process
++                .exe()
++                .as_os_str()
++                .eq_ignore_ascii_case(exe.as_os_str())
++    };
++    for (pid, process) in system.processes() {
++        if !is_tray(process) {
++            continue;
++        }
++        unsafe {
++            let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid.as_u32());
++            if handle.is_null() {
++                return Err(io::Error::last_os_error());
++            }
++            // Recheck the PID while holding the handle so a reused PID cannot target another app.
++            let mut current = System::new();
++            current.refresh_process(*pid);
++            let result = if !current.process(*pid).is_some_and(is_tray) {
++                Ok(())
++            } else if TerminateProcess(handle, 0) == 0 {
++                Err(io::Error::last_os_error())
++            } else if WaitForSingleObject(handle, 5000) != 0 {
++                Err(io::Error::new(io::ErrorKind::TimedOut, "Tray did not exit"))
++            } else {
++                Ok(())
++            };
++            CloseHandle(handle);
++            result?;
++        }
++    }
++    Ok(())
++}
++
++fn same_exe(path: &Path) -> io::Result<bool> {
++    Ok(path.try_exists()?
++        && fs::canonicalize(env::current_exe()?)?
++            .as_os_str()
++            .eq_ignore_ascii_case(fs::canonicalize(path)?.as_os_str()))
++}
++
++fn copy_host(exe: &Path) -> io::Result<()> {
++    if same_exe(exe)? {
++        return Ok(());
++    }
++    fs::create_dir_all(exe.parent().unwrap())?;
++    let tmp = exe.with_extension(format!("{}.tmp", std::process::id()));
++    let mut input = fs::File::open(env::current_exe()?)?;
++    let mut output = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&tmp)?;
++    let result = (|| {
++        io::copy(&mut input, &mut output)?;
++        output.sync_all()?;
++        drop(output);
++        // SCM reports Stopped just before the process releases its image.
++        let deadline = Instant::now() + Duration::from_secs(5);
++        loop {
++            match fs::rename(&tmp, exe) {
++                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && Instant::now() < deadline => {
++                    thread::sleep(Duration::from_millis(100))
++                }
++                result => return result,
++            }
++        }
++    })();
++    if result.is_err() {
++        let _ = fs::remove_file(tmp);
++    }
++    result
++}
++
++pub fn install(
++    update: NetworkUpdate,
++    password: &str,
++    force_config: bool,
++    start: bool,
++) -> io::Result<MiniConfig> {
++    check_paths()?;
++    let cfg = if force_config || !mini_config::config_path().try_exists()? {
++        let mut cfg = MiniConfig::default();
++        cfg.network.allowed_ips = vec!["127.0.0.1/32".into()];
++        cfg
++    } else {
++        read_config()?
++    };
++    let cfg = update_config(cfg, update, password)?;
++    let exe = installed_exe();
++    stop_service()?;
++    copy_host(&exe)?;
++    save_config(&cfg)?;
++    register_service(exe)?;
++    if start {
++        start_service()?;
++    }
++    Ok(cfg)
++}
++
++pub fn uninstall(purge_config: bool, remove_install_dir: bool) -> io::Result<()> {
++    check_paths()?;
++    let exe = installed_exe();
++    if remove_install_dir && same_exe(&exe)? {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "Run --remove-install-dir from a separate copy",
++        ));
++    }
++    stop_service()?;
++    if let Some(svc) = open_service(ServiceAccess::DELETE)? {
++        svc.delete().map_err(scm_error)?;
++    }
++    for (remove, file) in [
++        (purge_config, mini_config::config_path()),
++        (remove_install_dir, exe),
++    ] {
++        let dir = file.parent().unwrap();
++        if remove && dir.try_exists()? {
++            check_path(dir)?;
++            fs::remove_dir_all(dir)?;
++        }
++    }
++    Ok(())
++}
++
++pub fn active_ipv4_addresses() -> io::Result<Vec<Ipv4Addr>> {
++    use windows::Win32::{
++        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA},
++        NetworkManagement::{
++            IpHelper::{
++                GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
++                GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
++            },
++            Ndis::IfOperStatusUp,
++        },
++        Networking::WinSock::{IpDadStatePreferred, AF_INET, SOCKADDR_IN},
++    };
++    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
++    let mut bytes = 15 * 1024u32;
++    let mut addresses = Vec::new();
++    loop {
++        // Keep the linked list and its pointed-to socket addresses aligned and alive.
++        let mut buffer = vec![0u64; (bytes as usize + 7) / 8];
++        let mut adapter = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
++        unsafe {
++            let code =
++                GetAdaptersAddresses(AF_INET.0.into(), flags, None, Some(adapter), &mut bytes);
++            if code == ERROR_BUFFER_OVERFLOW.0 {
++                continue;
++            }
++            if code == ERROR_NO_DATA.0 {
++                return Ok(addresses);
++            }
++            if code != 0 {
++                return Err(io::Error::from_raw_os_error(code as i32));
++            }
++            while let Some(item) = adapter.as_ref() {
++                adapter = item.Next;
++                if item.OperStatus != IfOperStatusUp {
++                    continue;
++                }
++                let mut unicast = item.FirstUnicastAddress;
++                while let Some(address) = unicast.as_ref() {
++                    unicast = address.Next;
++                    if address.DadState != IpDadStatePreferred {
++                        continue;
++                    }
++                    let socket = &*address.Address.lpSockaddr.cast::<SOCKADDR_IN>();
++                    let ip = Ipv4Addr::from(socket.sin_addr.S_un.S_addr.to_ne_bytes());
++                    if !ip.is_loopback() && !ip.is_unspecified() && !addresses.contains(&ip) {
++                        addresses.push(ip);
++                    }
++                }
++            }
++        }
++        return Ok(addresses);
++    }
++}

@@ -115,15 +115,34 @@ class DeploymentTests(unittest.TestCase):
             self.assertIn("#Requires -Version 5.1", script)
             self.assertIn("#Requires -RunAsAdministrator", script)
             self.assertIn("RustDeskMiniSvc", script)
-            self.assertIn("$LASTEXITCODE", script)
-        self.assertIn("Set-PrivateConfigAcl $configDir", install)
-        self.assertIn("Set-PrivateConfigAcl $config\n", install)
-        self.assertIn("RemoveAccessRuleSpecific", install)
-        grants = next(line for line in install.splitlines() if "icacls.exe" in line)
-        self.assertIn("/inheritance:r", grants)
-        self.assertEqual(grants.split("/grant:r ")[1], '"*S-1-5-18:$rights" "*S-1-5-32-544:$rights"')
-        self.assertIn("(OI)(CI)F", install)
-        for command in ("--set-password", "--check-config", "start= auto", "failure $service", "ForceConfig"):
-            self.assertIn(command, install)
-        for command in ("Stop-Service", "sc.exe delete", "--tray", "if ($PurgeConfig)", "if ($RemoveInstallDir)"):
-            self.assertIn(command, uninstall)
+            self.assertIn("Start-Process", script)
+            self.assertIn("-NoNewWindow -Wait -PassThru", script)
+            self.assertIn("$proc.ExitCode", script)
+            self.assertNotRegex(script, r"sc\.exe|icacls|Set-Acl|Stop-Service|Remove-Item")
+        for flag in ("--install", "--prompt-if-needed", "--force-config", "$ForceConfig"):
+            self.assertIn(flag, install)
+        for flag in ("--uninstall", "--purge-config", "--remove-install-dir", "$PurgeConfig", "$RemoveInstallDir"):
+            self.assertIn(flag, uninstall)
+
+    def test_native_installer_contract(self):
+        patch = read("patches/rustdesk/07-host-installer-cli.patch")
+        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
+        for marker in (
+            'windows_subsystem = "windows"', 'level="asInvoker"', 'PerMonitorV2',
+            'Microsoft.Windows.Common-Controls', 'rustc-link-arg-bin=rustdesk-mini-host',
+            'AttachConsole(ATTACH_PARENT_PROCESS)', 'FILE_TYPE_DISK', 'FILE_TYPE_PIPE',
+            'SetStdHandle', 'FILE_ATTRIBUTE_REPARSE_POINT', 'SetFileSecurityW',
+            'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)',
+            'mini_config::check_config_and_acl()', 'ServiceStartType::AutoStart',
+            'LocalSystem', 'ServiceActionType::Restart', 'GetAdaptersAddresses',
+            'generate_firewall_commands', 'parse_allowed_ips', 'update_config',
+        ):
+            self.assertIn(marker, added)
+        self.assertNotRegex(added, r"requireAdministrator|powershell\.exe|icacls\.exe")
+        for flag in ("--install", "--listen", "--port", "--allowed-ips", "--password-stdin",
+                     "--start", "--force-config", "--uninstall", "--purge-config", "--remove-install-dir"):
+            self.assertIn(f'"{flag}"', added)
+        install = added.split("pub fn install(", 1)[1].split("pub fn uninstall(", 1)[0]
+        steps = ["check_paths()", "update_config(", "stop_service()", "copy_host(", "save_config(", "register_service(", "start_service()"]
+        offsets = [install.index(step) for step in steps]
+        self.assertEqual(offsets, sorted(offsets))
