@@ -1,0 +1,79 @@
+diff --git a/src/config.rs b/src/config.rs
+index 4a31e58..609b96e 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -50,6 +50,10 @@ pub const READ_TIMEOUT: u64 = 18_000;
+ pub const REG_INTERVAL: i64 = 15_000;
+ pub const COMPRESS_LEVEL: i32 = 3;
+ const SERIAL: i32 = 3;
++#[cfg(windows)]
++const DEFAULT_APP_NAME: &str = "RustDeskMini";
++#[cfg(not(windows))]
++const DEFAULT_APP_NAME: &str = "RustDesk";
+ const CONFIG_STORE_LOG_INTERVAL: Duration = Duration::from_secs(30);
+ 
+ #[cfg(target_os = "macos")]
+@@ -68,7 +72,7 @@ lazy_static::lazy_static! {
+     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
+     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
+     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
+-    pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());
++    pub static ref APP_NAME: RwLock<String> = RwLock::new(DEFAULT_APP_NAME.to_owned());
+     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
+     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
+     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
+@@ -1003,14 +1007,7 @@ impl Config {
+     pub fn ipc_path(postfix: &str) -> String {
+         #[cfg(windows)]
+         {
+-            // \\ServerName\pipe\PipeName
+-            // where ServerName is either the name of a remote computer or a period, to specify the local computer.
+-            // https://docs.microsoft.com/en-us/windows/win32/ipc/pipe-names
+-            format!(
+-                "\\\\.\\pipe\\{}\\query{}",
+-                *APP_NAME.read().unwrap(),
+-                postfix
+-            )
++            format!(r"\\.\pipe\{}{}", DEFAULT_APP_NAME, postfix)
+         }
+         #[cfg(not(windows))]
+         {
+@@ -3092,6 +3089,38 @@ mod tests {
+ 
+     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+ 
++    #[cfg(windows)]
++    #[test]
++    fn mini_windows_paths() {
++        let root = directories_next::BaseDirs::new()
++            .unwrap()
++            .config_dir()
++            .join("RustDeskMini");
++        let root = patch(root);
++        let config = root.join("config");
++        assert_eq!(Config::file(), config.join("RustDeskMini.toml"));
++        assert_eq!(
++            Config::file_("_local"),
++            config.join("RustDeskMini_local.toml")
++        );
++        assert_eq!(
++            PeerConfig::path("123456789"),
++            config.join("peers/123456789.toml")
++        );
++        assert_eq!(Config::log_path(), root.join("log"));
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn mini_windows_pipes() {
++        for suffix in ["", "_cm", "_service", "_server"] {
++            assert_eq!(
++                Config::ipc_path(suffix),
++                format!(r"\\.\pipe\RustDeskMini{}", suffix)
++            );
++        }
++    }
++
+     struct ConfigStateTestGuard {
+         original_config: Config,
+         original_hard_settings: HashMap<String, String>,

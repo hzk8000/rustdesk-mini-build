@@ -184,6 +184,27 @@ class ClientPatchTests(unittest.TestCase):
                     )
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+            # Windows 配置、历史与日志共用应用名，监听和连接共用管道生成器。
+            config = (target / "libs/hbb_common/src/config.rs").read_text()
+            common = (target / "src/common.rs").read_text()
+            ipc = (target / "src/ipc.rs").read_text()
+            self.assertIn('#[cfg(windows)]\nconst DEFAULT_APP_NAME: &str = "RustDeskMini";', config)
+            self.assertIn("RwLock::new(DEFAULT_APP_NAME.to_owned())", config)
+            self.assertIn('ProjectDirs::from("", &org, &APP_NAME.read().unwrap())', config)
+            self.assertIn("Config::path(PEERS)", config)
+            self.assertIn('Self::path("").parent()', config)
+            self.assertIn('#[cfg(not(windows))]\n    if let Some(app_name)', common)
+            self.assertIn(r'format!(r"\\.\pipe\{}{}", DEFAULT_APP_NAME, postfix)', config)
+            self.assertIn("let path = Config::ipc_path(postfix);", ipc)
+            self.assertIn("ipc_windows::connect(&Config::ipc_path(postfix)", ipc)
+            self.assertIn(
+                r"\\.\pipe\rustdesk-mini-ipc", (target / "src/mini_ipc.rs").read_text()
+            )
+            self.assertIn(
+                'root.join("rustdesk-mini").join("config.toml")',
+                (target / "src/mini_config.rs").read_text(),
+            )
+
             # 2. 零外联静态审计必须 0 违规
             audit_res = subprocess.run(
                 [
