@@ -163,7 +163,7 @@ jobs:
   build-client-win64:
     needs: [prepare-and-audit, warm-vcpkg-cache, generate-bridge]
     if: ${{ !inputs.warm_cache_only }}
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4

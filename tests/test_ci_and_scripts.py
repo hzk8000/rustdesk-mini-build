@@ -31,7 +31,8 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", str(prepare))
         for role in ("host", "client"):
             job = self.jobs[f"build-{role}-win64"]
-            self.assertEqual(job["runs-on"], "windows-latest")
+            expected_runner = "windows-2022" if role == "client" else "windows-latest"
+            self.assertEqual(job["runs-on"], expected_runner)
             expected = {"prepare-and-audit", "warm-vcpkg-cache"}
             if role == "client":
                 expected.add("generate-bridge")
