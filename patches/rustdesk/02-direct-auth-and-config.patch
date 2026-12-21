@@ -256,10 +256,10 @@ index f6e48a1..23daf9f 100644
  mod rendezvous_mediator;
 diff --git a/src/mini_config.rs b/src/mini_config.rs
 new file mode 100644
-index 0000000..bfd6abd
+index 0000000..8773ca7
 --- /dev/null
 +++ b/src/mini_config.rs
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,542 @@
 +use ring::{
 +    pbkdf2,
 +    rand::{SecureRandom, SystemRandom},
@@ -528,6 +528,135 @@ index 0000000..bfd6abd
 +    result
 +}
 +
++#[cfg(windows)]
++fn verify_windows_acl(path: &Path) -> io::Result<()> {
++    use std::ffi::c_void;
++    use std::os::windows::ffi::OsStrExt;
++    use windows::core::PCWSTR;
++    use windows::Win32::Foundation::{LocalFree, HLOCAL};
++    use windows::Win32::Security::{
++        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
++        GetAce, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
++        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
++        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
++    };
++
++    const ACCESS_ALLOWED_ACE_TYPE_U8: u8 = 0;
++    const INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
++    const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
++    const GENERIC_ALL_MASK: u32 = 0x1000_0000;
++
++    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
++    let mut owner = PSID::default();
++    let mut dacl: *mut ACL = std::ptr::null_mut();
++    let mut sd = PSECURITY_DESCRIPTOR::default();
++
++    unsafe {
++        GetNamedSecurityInfoW(
++            PCWSTR(wide.as_ptr()),
++            SE_FILE_OBJECT,
++            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
++            Some(&mut owner),
++            None,
++            Some(&mut dacl),
++            None,
++            Some(&mut sd),
++        )
++    }
++    .ok()
++    .map_err(|e| {
++        invalid(format!(
++            "Failed to read Windows security descriptor for {}: {e}",
++            path.display()
++        ))
++    })?;
++
++    struct OwnedSd(*mut c_void);
++    impl Drop for OwnedSd {
++        fn drop(&mut self) {
++            if !self.0.is_null() {
++                unsafe {
++                    let _ = LocalFree(Some(HLOCAL(self.0)));
++                }
++            }
++        }
++    }
++    let _sd_guard = OwnedSd(sd.0);
++
++    if owner.0.is_null() || dacl.is_null() {
++        return Err(invalid(format!(
++            "Missing owner or DACL on {}",
++            path.display()
++        )));
++    }
++
++    let is_system = |sid: PSID| unsafe { IsWellKnownSid(sid, WinLocalSystemSid).as_bool() };
++    let is_admins =
++        |sid: PSID| unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool() };
++
++    if !is_system(owner) && !is_admins(owner) {
++        return Err(invalid(format!(
++            "Untrusted owner on {} (expected SYSTEM or Administrators)",
++            path.display()
++        )));
++    }
++
++    let ace_count = unsafe { (*dacl).AceCount };
++    let mut has_system_full = false;
++    let mut has_admins_full = false;
++
++    for idx in 0..ace_count {
++        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
++        unsafe { GetAce(dacl, idx as u32, &mut ace_ptr) }.map_err(|e| {
++            invalid(format!(
++                "Failed to read ACE {idx} on {}: {e}",
++                path.display()
++            ))
++        })?;
++        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
++        if header.AceType != ACCESS_ALLOWED_ACE_TYPE_U8
++            || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
++        {
++            return Err(invalid(format!(
++                "Disallowed ACE type {} on {}",
++                header.AceType,
++                path.display()
++            )));
++        }
++        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
++        let sid = PSID(std::ptr::addr_of!(ace.SidStart) as *mut c_void);
++        let sid_is_sys = is_system(sid);
++        let sid_is_adm = is_admins(sid);
++        if !sid_is_sys && !sid_is_adm {
++            return Err(invalid(format!(
++                "Untrusted SID present in DACL of {}",
++                path.display()
++            )));
++        }
++        let applies_here = (header.AceFlags & INHERIT_ONLY_ACE_FLAG) == 0;
++        let has_full = (ace.Mask & FILE_ALL_ACCESS_MASK) == FILE_ALL_ACCESS_MASK
++            || (ace.Mask & GENERIC_ALL_MASK) == GENERIC_ALL_MASK;
++        if applies_here && has_full {
++            if sid_is_sys {
++                has_system_full = true;
++            }
++            if sid_is_adm {
++                has_admins_full = true;
++            }
++        }
++    }
++
++    if !has_system_full || !has_admins_full {
++        return Err(invalid(format!(
++            "Incomplete DACL on {} (system_full={}, admins_full={})",
++            path.display(),
++            has_system_full,
++            has_admins_full
++        )));
++    }
++    Ok(())
++}
++
 +pub fn check_config_and_acl() -> io::Result<MiniConfig> {
 +    let path = config_path();
 +    let parent = path
@@ -545,34 +674,9 @@ index 0000000..bfd6abd
 +                return Err(invalid("Unsafe configuration permissions"));
 +            }
 +        }
-+    }
-+    #[cfg(windows)]
-+    {
-+        use std::os::windows::process::CommandExt;
-+        let shell =
-+            PathBuf::from(env::var_os("SystemRoot").ok_or_else(|| invalid("Missing SystemRoot"))?)
-+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-+        let status = std::process::Command::new(shell).creation_flags(0x08000000)
-+            .env("MINI_CONFIG_PATH", &path)
-+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-+                $ErrorActionPreference = 'Stop'
-+                $trusted = @('S-1-5-18','S-1-5-32-544')
-+                foreach ($item in @($env:MINI_CONFIG_PATH, [IO.Path]::GetDirectoryName($env:MINI_CONFIG_PATH))) {
-+                    $acl = Get-Acl -LiteralPath $item
-+                    $sid = [Security.Principal.SecurityIdentifier]
-+                    if ($acl.GetOwner($sid).Value -notin $trusted) { exit 1 }
-+                    $full = @()
-+                    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
-+                        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin $trusted) { exit 1 }
-+                        if (($rule.FileSystemRights -band 2032127) -eq 2032127 -and !($rule.PropagationFlags -band 2)) {
-+                            $full += $rule.IdentityReference.Value
-+                        }
-+                    }
-+                    foreach ($id in $trusted) { if ($id -notin $full) { exit 1 } }
-+                }
-+            "#]).status()?;
-+        if !status.success() {
-+            return Err(invalid("Unsafe configuration ACL"));
++        #[cfg(windows)]
++        {
++            verify_windows_acl(item)?;
 +        }
 +    }
 +    load_config()
